@@ -125,6 +125,43 @@ static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t
     }
 }
 
+// rows of ne00 elements, block (x, y) converts part y of row rows[x] (row 0 for x == n_rows, nothing for negative entries)
+static __global__ void dequantize_block_q4_0_f16_rows(
+        const void * __restrict__ vx, half * __restrict__ yy,
+        const int64_t ne00, const int64_t ne01,
+        const int32_t * __restrict__ rows, const int64_t n_rows) {
+    const int64_t row = blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
+    if (row < 0 || row >= ne01) {
+        return; // padding
+    }
+
+    const int64_t nb_row = ne00 / QK4_0;
+    const int64_t ipart  = blockIdx.y;
+
+    // assume 32 threads: 8 Q4_0 blocks (256 elements) per part
+    const int64_t tid = threadIdx.x;
+    const int64_t il  = tid / 8;
+    const int64_t ir  = tid % 8;
+    const int64_t ib  = 8*ipart + ir;
+    if (ib >= nb_row) {
+        return;
+    }
+
+    const block_q4_0 * x = (const block_q4_0 *) vx + row*nb_row + ib;
+    half * y = yy + row*ne00 + 256*ipart + 32*ir + 4*il;
+
+    const float d  = __half2float(x->d);
+    const float dm = -8*d;
+
+    const uint8_t * q = x->qs + 4*il;
+
+#pragma unroll
+    for (int l = 0; l < 4; ++l) {
+        y[l +  0] = ggml_cuda_cast<half>(d * (q[l] & 0xF) + dm);
+        y[l + 16] = ggml_cuda_cast<half>(d * (q[l] >>  4) + dm);
+    }
+}
+
 template<typename dst_t>
 static __global__ void dequantize_block_q4_1(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
 
@@ -329,6 +366,20 @@ static void dequantize_row_q4_0_cuda(const void * vx, dst_t * y, const int64_t k
     const int nb32 = k / 32;
     const int nb = (k + 255) / 256;
     dequantize_block_q4_0<<<nb, 32, 0, stream>>>(vx, y, nb32);
+}
+
+// for ne01 contiguous rows of ne00 elements, converts only the rows in rows[0..n_rows) and row 0
+static void dequantize_block_q4_0_f16_rows_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
+        const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
+    const int64_t nb_row     = ne00 / QK4_0;
+    const int64_t nparts     = (nb_row + 7) / 8;
+    const int64_t nparts_all = (ne00*ne01 + 255) / 256;
+    if ((n_rows + 1)*nparts >= nparts_all || nparts > 65535 || ne00 % QK4_0 != 0) {
+        dequantize_row_q4_0_cuda<half>(vx, y, ne00*ne01, stream);
+        return;
+    }
+    const dim3 num_blocks(n_rows + 1, nparts, 1);
+    dequantize_block_q4_0_f16_rows<<<num_blocks, 32, 0, stream>>>(vx, y, ne00, ne01, rows, n_rows);
 }
 
 template<typename dst_t>
@@ -723,6 +774,9 @@ to_fp32_cuda_t ggml_get_to_fp32_cuda(ggml_type type) {
 }
 
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type) {
+    if (type == GGML_TYPE_Q4_0) {
+        return dequantize_block_q4_0_f16_rows_cuda;
+    }
     if (type == GGML_TYPE_Q8_0 && fp16_available(ggml_cuda_info().devices[ggml_cuda_get_device()].cc)) {
         return dequantize_block_q8_0_f16_rows_cuda;
     }
