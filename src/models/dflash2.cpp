@@ -76,6 +76,15 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
     if (!ggml_is_contiguous(dynamic) || dynamic->ne[1] != n_tokens) {
         dynamic = ggml_cont_2d(ctx0, dynamic, dynamic->ne[0], n_tokens);
     }
+    if (hidden->type == GGML_TYPE_F32 && dynamic->type == GGML_TYPE_F32 &&
+        base->type == GGML_TYPE_F32 && ggml_is_contiguous(base)) {
+        ggml_tensor * args[] = { hidden, dynamic, base };
+        ggml_tensor * out = ggml_custom_4d(ctx0, GGML_TYPE_F32, hidden_size, n_tokens, 1, 1,
+                args, 3, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_conv"));
+        const int32_t params[3] = { (int32_t) side, (int32_t) group_size, (int32_t) block_size };
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        return out;
+    }
     ggml_tensor * blocks = ggml_reshape_3d(ctx0, hidden, hidden_size, block_size, n_blocks);
     ggml_tensor * coeffs = ggml_reshape_4d(ctx0, dynamic, n_groups, kernel_size, 2, n_tokens);
     ggml_tensor * coeffs_side = ggml_view_3d(ctx0, coeffs, n_groups, kernel_size, n_tokens,

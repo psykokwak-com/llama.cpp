@@ -3476,6 +3476,41 @@ struct test_internal_saxpy : public test_case {
     }
 };
 
+struct test_internal_dflash2_conv : public test_case {
+    const int64_t H;
+    const int64_t B;
+    const int64_t n_blocks;
+    const int64_t K;
+    const int64_t G;
+    const int32_t side;
+
+    std::string vars() override { return VARS_TO_STR6(H, B, n_blocks, K, G, side); }
+
+    test_internal_dflash2_conv(int64_t H = 2048, int64_t B = 5, int64_t n_blocks = 1, int64_t K = 2, int64_t G = 16, int32_t side = 0)
+        : H(H), B(B), n_blocks(n_blocks), K(K), G(G), side(side) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t T        = B * n_blocks;
+        const int64_t n_groups = H / G;
+
+        ggml_tensor * hidden  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, T);
+        ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * K * n_groups, T);
+        ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, K, 2);
+        ggml_set_name(hidden,  "hidden");
+        ggml_set_name(dynamic, "dynamic");
+        ggml_set_name(base,    "base");
+
+        ggml_tensor * args[] = { hidden, dynamic, base };
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, H, T, 1, 1, args, 3, nullptr, GGML_N_TASKS_MAX,
+                const_cast<char *>("ggml_internal_dflash2_conv"));
+        const int32_t params[3] = { side, (int32_t) G, (int32_t) B };
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS], params, sizeof(params));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+};
+
 // GGML_OP_SOLVE_TRI
 struct test_solve_tri : public test_case {
     const ggml_type              type;
@@ -4946,6 +4981,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
 
     test_cases.emplace_back(new test_internal_saxpy());
     test_cases.emplace_back(new test_internal_saxpy({ 1000, 3, 1, 1 }, -0.5f));
+    test_cases.emplace_back(new test_internal_dflash2_conv(2048, 5, 1, 2, 16, 0));
+    test_cases.emplace_back(new test_internal_dflash2_conv(2048, 5, 1, 2, 16, 1));
+    test_cases.emplace_back(new test_internal_dflash2_conv(2048, 1, 1, 2, 16, 0));
+    test_cases.emplace_back(new test_internal_dflash2_conv(2048, 4, 2, 2, 16, 1));
 
     test_cases.emplace_back(new test_sleep(0));
     test_cases.emplace_back(new test_sleep(10, GGML_TYPE_F16, { 128, 4, 2, 2 }));
