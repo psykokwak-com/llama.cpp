@@ -490,9 +490,6 @@ llama_context::llama_context(
         const int64_t max_nodes = graph_max_nodes();
 
         gf_res_reserve = std::make_unique<llm_graph_result>(max_nodes);
-        for (auto & res : gf_res_prev) {
-            res = std::make_unique<llm_graph_result>(max_nodes);
-        }
     }
 
     if (!hparams.vocab_only) {
@@ -1014,7 +1011,7 @@ void llama_context::sched_reserve() {
 
     gf_res_reserve->set_max_nodes(max_nodes);
     gf_res_reserve->reset();
-    for (auto & res : gf_res_prev) {
+    for (auto & [key, res] : gf_res_prev) {
         res->set_max_nodes(max_nodes);
         res->reset();
     }
@@ -1300,7 +1297,7 @@ bool llama_context::memory_update(bool optimize) {
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
-        for (auto & res : gf_res_prev) {
+        for (auto & [key, res] : gf_res_prev) {
             res->reset();
         }
         gf_res_prev_active = nullptr;
@@ -2125,7 +2122,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
-    auto * res = get_gf_res_prev();
+    auto * res = get_gf_res_prev(ubatch);
     auto * gf  = res->get_gf();
 
     // the new graph parameters
@@ -3282,8 +3279,19 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
     return static_cast<llm_graph_result *>(gf_res_reserve.get());
 }
 
-llm_graph_result * llama_context::get_gf_res_prev() {
-    return gf_res_prev[n_outputs > 0].get();
+llm_graph_result * llama_context::get_gf_res_prev(const llama_ubatch & ubatch) {
+    const uint32_t has_out = n_outputs > 0 ? 1u : 0u;
+    const uint32_t is_embd = (ubatch.embd || ubatch.embd_row) ? 1u : 0u;
+    // DFlash/DFlash2 alternate embd-inject (variable small n_tokens) with token-draft (n_outputs == 0).
+    // Give each recurring small shape its own arena so CUDA graph cache keys (nodes[0]) do not collide.
+    const uint32_t nt_key  = (is_embd && ubatch.n_tokens <= 16) ? ubatch.n_tokens : 0u;
+    const uint32_t key     = has_out | (is_embd << 1) | (nt_key << 2);
+
+    auto & res = gf_res_prev[key];
+    if (!res) {
+        res = std::make_unique<llm_graph_result>(gf_res_reserve->get_max_nodes());
+    }
+    return res.get();
 }
 
 // pack sampler outputs into as few sequences as possible before using sequences without samplers
@@ -3356,7 +3364,7 @@ ggml_cgraph * llama_context::graph_reserve(
     ggml_backend_sched_reset(sched.get());
 
     // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-    for (auto & res : gf_res_prev) {
+    for (auto & [key, res] : gf_res_prev) {
         res->reset();
     }
     gf_res_prev_active = nullptr;
@@ -4747,7 +4755,7 @@ void llama_context::opt_epoch_iter(
                 break;
             }
 
-            auto * res = get_gf_res_prev();
+            auto * res = get_gf_res_prev(ubatch);
 
             const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
 
