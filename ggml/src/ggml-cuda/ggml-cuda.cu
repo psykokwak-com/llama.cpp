@@ -1015,6 +1015,103 @@ static std::mutex ggml_cuda_lock;
 static std::condition_variable ggml_cuda_lock_cv;
 static std::atomic<int> ggml_cuda_lock_counter;
 
+static constexpr size_t GGML_CUDA_H2D_STAGING_CHUNK   = 512 * 1024;
+static constexpr int    GGML_CUDA_H2D_STAGING_NCHUNKS = 4;
+
+static bool ggml_cuda_h2d_staging_enabled() {
+    static const bool enabled = !ggml_cuda_pinned_memory_disabled() && !ggml_cuda_env_flag("GGML_CUDA_DISABLE_H2D_STAGING");
+    return enabled;
+}
+
+struct ggml_cuda_h2d_staging {
+    int         device = -1;
+    char *      buf    = nullptr;
+    bool        failed = false;
+    int         chunk  = 0;
+    size_t      offset = 0;
+    cudaEvent_t events[GGML_CUDA_H2D_STAGING_NCHUNKS]         = {};
+    bool        event_recorded[GGML_CUDA_H2D_STAGING_NCHUNKS] = {};
+
+    ~ggml_cuda_h2d_staging() {
+        if (device >= 0) {
+            ggml_cuda_set_device(device);
+        }
+        for (int i = 0; i < GGML_CUDA_H2D_STAGING_NCHUNKS; ++i) {
+            if (events[i] != nullptr) {
+                CUDA_CHECK(cudaEventDestroy(events[i]));
+            }
+        }
+        if (buf != nullptr) {
+            CUDA_CHECK(cudaFreeHost(buf));
+        }
+    }
+
+    bool copy(void * dst_dev, const void * src_host, size_t size, int dev, cudaStream_t stream) {
+        if (failed || size > GGML_CUDA_H2D_STAGING_CHUNK) {
+            return false;
+        }
+        if (buf == nullptr) {
+            device = dev;
+            ggml_cuda_set_device(dev);
+            cudaError_t err = cudaHostAlloc(&buf, GGML_CUDA_H2D_STAGING_CHUNK * GGML_CUDA_H2D_STAGING_NCHUNKS, cudaHostAllocDefault);
+            if (err != cudaSuccess) {
+                (void) cudaGetLastError();
+                failed = true;
+                return false;
+            }
+            for (int i = 0; i < GGML_CUDA_H2D_STAGING_NCHUNKS; ++i) {
+                CUDA_CHECK(cudaEventCreateWithFlags(&events[i], cudaEventDisableTiming));
+            }
+        }
+        const size_t aligned = (size + 15) & ~size_t(15);
+        if (offset + aligned > GGML_CUDA_H2D_STAGING_CHUNK) {
+            if (offset > 0) {
+                CUDA_CHECK(cudaEventRecord(events[chunk], stream));
+                event_recorded[chunk] = true;
+            }
+            chunk  = (chunk + 1) % GGML_CUDA_H2D_STAGING_NCHUNKS;
+            offset = 0;
+            if (event_recorded[chunk]) {
+                CUDA_CHECK(cudaEventSynchronize(events[chunk]));
+                event_recorded[chunk] = false;
+            }
+        }
+        char * slot = buf + (size_t) chunk * GGML_CUDA_H2D_STAGING_CHUNK + offset;
+        memcpy(slot, src_host, size);
+        offset += aligned;
+        CUDA_CHECK(cudaMemcpyAsync(dst_dev, slot, size, cudaMemcpyHostToDevice, stream));
+        return true;
+    }
+};
+
+static std::mutex ggml_cuda_h2d_staging_mutex;
+static std::unordered_map<const ggml_backend_cuda_context *, std::unique_ptr<ggml_cuda_h2d_staging>> ggml_cuda_h2d_stagings;
+
+static ggml_cuda_h2d_staging * ggml_cuda_get_h2d_staging(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_h2d_staging_mutex);
+    auto & ptr = ggml_cuda_h2d_stagings[ctx];
+    if (!ptr) {
+        ptr = std::make_unique<ggml_cuda_h2d_staging>();
+    }
+    return ptr.get();
+}
+
+static void ggml_cuda_destroy_h2d_staging(ggml_backend_cuda_context * ctx) {
+    std::unique_ptr<ggml_cuda_h2d_staging> staging;
+    {
+        std::lock_guard<std::mutex> lock(ggml_cuda_h2d_staging_mutex);
+        auto it = ggml_cuda_h2d_stagings.find(ctx);
+        if (it != ggml_cuda_h2d_stagings.end()) {
+            staging = std::move(it->second);
+            ggml_cuda_h2d_stagings.erase(it);
+        }
+    }
+    if (staging && staging->buf != nullptr && ctx->streams[ctx->device][0] != nullptr) {
+        ggml_cuda_set_device(ctx->device);
+        CUDA_CHECK(cudaStreamSynchronize(ctx->streams[ctx->device][0]));
+    }
+}
+
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (getenv("GGML_CUDA_Q8_1_REUSE_STATS")) {
         GGML_LOG_INFO("%s: src1 q8_1 reuse: %lld hits, %lld quantizations\n", __func__,
@@ -1022,6 +1119,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     }
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
+
+    ggml_cuda_destroy_h2d_staging(this);
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -2352,6 +2451,22 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    if (size == 0) {
+        return;
+    }
+
+    if (size <= GGML_CUDA_H2D_STAGING_CHUNK && ggml_cuda_h2d_staging_enabled()) {
+        cudaStream_t s = cuda_ctx->stream();
+        if (cuda_ctx->curr_stream_no == 0 &&
+                ggml_cuda_get_h2d_staging(cuda_ctx)->copy((char *) tensor->data + offset, data, size, cuda_ctx->device, s)) {
+            return;
+        }
+        // caller skipped stream sync assuming staged copy; sync here on rare fallback
+        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, s));
+        CUDA_CHECK(cudaStreamSynchronize(s));
+        return;
+    }
+
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
@@ -3548,12 +3663,13 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
 #endif
 
     props->caps = {
-        /* .async                 = */ true,
-        /* .host_buffer           = */ host_buffer,
-        /* .buffer_from_host_ptr  = */ false,
-        /* .events                = */ events,
-        /* .mmap_support          = */ props->type != GGML_BACKEND_DEVICE_TYPE_IGPU,
-        /* .fast_async_host_input = */ true,
+        /* .async                       = */ true,
+        /* .host_buffer                 = */ host_buffer,
+        /* .buffer_from_host_ptr        = */ false,
+        /* .events                      = */ events,
+        /* .mmap_support                = */ props->type != GGML_BACKEND_DEVICE_TYPE_IGPU,
+        /* .fast_async_host_input       = */ true,
+        /* .staged_async_host_input_max = */ ggml_cuda_h2d_staging_enabled() ? GGML_CUDA_H2D_STAGING_CHUNK : 0,
     };
 }
 

@@ -163,6 +163,8 @@ extern "C" {
         bool mmap_support;
         // set_tensor_async from host memory can be ordered with the graph computation and can therefore be faster than a blocking write
         bool fast_async_host_input;
+        // max byte size for which set_tensor_async copies host input into backend-owned staging before returning (0 = caller must synchronize)
+        size_t staged_async_host_input_max;
     };
 
     // all the device properties
