@@ -57,7 +57,7 @@ struct llama_mmap {
     size_t size() const;
     void * addr() const;
 
-    void unmap_fragment(size_t first, size_t last);
+    void unmap_fragment(size_t first, size_t last, int fd = -1);
 
     static const bool SUPPORTED;
 

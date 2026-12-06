@@ -2058,20 +2058,29 @@ bool llama_model_loader::load_all_data(
     if (size_done >= size_data) {
         // unmap offloaded tensors and metadata
         if (use_mmap) {
+            // Unmap and drop page cache for device-copied ranges so dead GPU weights cannot crowd out host/engram mmap tensors.
+            // LLAMA_MMAP_UNMAP_DEVICE=0 disables page-cache eviction and intra-file device range unmapping.
+            const char * unmap_env = getenv("LLAMA_MMAP_UNMAP_DEVICE");
+            const bool unmap_device = unmap_env == nullptr || atoi(unmap_env) != 0;
+            size_t n_evicted = 0;
+
             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
                 const auto & mmap_used = mmaps_used.at(idx);
                 auto & mapping = mappings.at(idx);
-                mapping->unmap_fragment(0, mmap_used.first);
+                const int evict_fd = unmap_device ? files.at(idx)->file_id() : -1;
+                mapping->unmap_fragment(0, mmap_used.first, evict_fd);
+                if (evict_fd >= 0) {
+                    n_evicted += mmap_used.first;
+                }
                 if (mmap_used.second != 0) {
-                    mapping->unmap_fragment(mmap_used.second, mapping->size());
+                    mapping->unmap_fragment(mmap_used.second, mapping->size(), evict_fd);
+                    if (evict_fd >= 0 && mapping->size() > mmap_used.second) {
+                        n_evicted += mapping->size() - mmap_used.second;
+                    }
                 }
             }
 
-            // With host experts (--n-cpu-moe), the trim above leaves device-copied tensors mapped and they crowd out the experts.
-            // Unmap them; LLAMA_MMAP_UNMAP_DEVICE=0 keeps them.
-            const char * unmap_env = getenv("LLAMA_MMAP_UNMAP_DEVICE");
-            if (unmap_env == nullptr || atoi(unmap_env) != 0) {
-                size_t n_bytes = 0;
+            if (unmap_device) {
                 for (const auto & r : device_ranges) {
                     const auto & mmap_used = mmaps_used.at(r.idx);
                     const size_t first = std::max(r.offs, mmap_used.first);
@@ -2081,12 +2090,12 @@ bool llama_model_loader::load_all_data(
                         return m.idx == r.idx && m.offs < last && first < m.offs + m.size;
                     });
                     if (first < last && !shared) {
-                        mappings.at(r.idx)->unmap_fragment(first, last);
-                        n_bytes += last - first;
+                        mappings.at(r.idx)->unmap_fragment(first, last, files.at(r.idx)->file_id());
+                        n_evicted += last - first;
                     }
                 }
-                if (n_bytes > 0) {
-                    LLAMA_LOG_INFO("%s: unmapped %.2f MiB of tensors copied to a device (LLAMA_MMAP_UNMAP_DEVICE=0 keeps them mapped)\n", __func__, n_bytes/1048576.0);
+                if (n_evicted > 0) {
+                    LLAMA_LOG_INFO("%s: unmapped and dropped %.2f MiB of unused mmap pages (LLAMA_MMAP_UNMAP_DEVICE=0 disables)\n", __func__, n_evicted/1048576.0);
                 }
             }
             device_ranges.clear();

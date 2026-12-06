@@ -777,7 +777,8 @@ struct llama_mmap::impl {
         }
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    void unmap_fragment(size_t first, size_t last, int fd = -1) {
+        const bool full_file = first == 0 && last >= size;
         int page_size = sysconf(_SC_PAGESIZE);
         align_range(&first, &last, page_size);
         size_t len = last - first;
@@ -795,6 +796,16 @@ struct llama_mmap::impl {
         if (munmap(next_page_start, len)) {
             LLAMA_LOG_WARN("warning: munmap failed: %s\n", strerror(errno));
         }
+#ifdef __linux__
+        if (fd >= 0) {
+            // munmap only drops PTEs; drop clean file pages from the page cache too so dead
+            // device-copied weights on the active LRU cannot crowd out host/engram mmap tensors.
+            posix_fadvise(fd, (off_t) first, full_file ? (off_t) 0 : (off_t) len, POSIX_FADV_DONTNEED);
+        }
+#else
+        GGML_UNUSED(full_file);
+        GGML_UNUSED(fd);
+#endif
 
         std::vector<std::pair<size_t, size_t>> new_mapped_fragments;
         for (const auto & frag : mapped_fragments) {
@@ -874,9 +885,10 @@ struct llama_mmap::impl {
         }
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    void unmap_fragment(size_t first, size_t last, int fd = -1) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
+        GGML_UNUSED(fd);
     }
 
     ~impl() {
@@ -905,9 +917,10 @@ struct llama_mmap::impl {
         throw std::runtime_error("mmap not supported");
     }
 
-    void unmap_fragment(size_t first, size_t last) {
+    void unmap_fragment(size_t first, size_t last, int fd = -1) {
         GGML_UNUSED(first);
         GGML_UNUSED(last);
+        GGML_UNUSED(fd);
 
         throw std::runtime_error("mmap not supported");
     }
@@ -925,7 +938,7 @@ llama_mmap::~llama_mmap() = default;
 size_t llama_mmap::size() const { return pimpl->size; }
 void * llama_mmap::addr() const { return pimpl->addr; }
 
-void llama_mmap::unmap_fragment(size_t first, size_t last) { pimpl->unmap_fragment(first, last); }
+void llama_mmap::unmap_fragment(size_t first, size_t last, int fd) { pimpl->unmap_fragment(first, last, fd); }
 
 #if defined(_POSIX_MEMLOCK_RANGE) || defined(_WIN32)
 const bool llama_mmap::SUPPORTED  = true;
