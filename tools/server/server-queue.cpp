@@ -35,6 +35,7 @@ int server_queue::post(server_task && task, bool front) {
     }
     const int  task_id     = task.id;
     const bool reset_timer = task_resets_idle_timer(task.type);
+    const bool wake_worker = server_task_runs_while_yielding(task.type);
     QUE_DBG("new task, id = %d, front = %d\n", task_id, front);
     if (front) {
         queue_tasks.push_front(std::move(task));
@@ -44,6 +45,10 @@ int server_queue::post(server_task && task, bool front) {
     if (reset_timer) {
         time_last_task = ggml_time_ms();
     }
+    if (wake_worker && worker.yielding && !worker.busy) {
+        worker.busy = true;
+        worker.cv.notify_one();
+    }
     condition_tasks.notify_one();
     return task_id;
 }
@@ -51,10 +56,12 @@ int server_queue::post(server_task && task, bool front) {
 int server_queue::post(std::vector<server_task> && tasks, bool front) {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     bool reset_timer = false;
+    bool wake_worker = false;
     for (auto & task : tasks) {
         if (task.id == -1) {
             task.id = id++;
         }
+        wake_worker |= server_task_runs_while_yielding(task.type);
         // if this is cancel task make sure to clean up pending tasks
         if (task.type == SERVER_TASK_TYPE_CANCEL) {
             cleanup_pending_task(task.id_target);
@@ -69,6 +76,10 @@ int server_queue::post(std::vector<server_task> && tasks, bool front) {
     }
     if (reset_timer) {
         time_last_task = ggml_time_ms();
+    }
+    if (wake_worker && worker.yielding && !worker.busy) {
+        worker.busy = true;
+        worker.cv.notify_one();
     }
     condition_tasks.notify_one();
     return 0;
@@ -133,6 +144,10 @@ void server_queue::release_inflight() {
 void server_queue::terminate() {
     std::unique_lock<std::mutex> lock(mutex_tasks);
     running = false;
+    if (worker.yielding && !worker.busy) {
+        worker.busy = true;
+        worker.cv.notify_one();
+    }
     condition_tasks.notify_all();
 }
 
@@ -225,13 +240,21 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 
     QUE_DBG("%s", "yielding to queue\n");
 
+    // the worker is woken only for a task it can serve: the NEXT_RESPONSE task that drives the slots is queued
+    // during every decode, and waking the worker just to decline it costs two thread handoffs per yield
+    bool wake_worker = false;
     {
         std::unique_lock<std::mutex> lock(mutex_tasks);
         GGML_ASSERT(!worker.busy && "yield_to_queue() cannot be nested");
-        worker.busy     = true;
         worker.yielding = true;
+        wake_worker = !running || std::any_of(queue_tasks.begin(), queue_tasks.end(), [](const server_task & task) {
+            return server_task_runs_while_yielding(task.type);
+        });
+        worker.busy = wake_worker;
     }
-    worker.cv.notify_one();
+    if (wake_worker) {
+        worker.cv.notify_one();
+    }
 
     // run the work on the current thread, so that all ggml compute stays on the same thread
     std::exception_ptr exception;
@@ -244,12 +267,14 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     {
         std::unique_lock<std::mutex> lock(mutex_tasks);
 
-        // the yield is over, wait for the worker to finish its current task
+        // the yield is over, wait for the worker only if it was actually woken
         worker.yielding = false;
-        condition_tasks.notify_all();
-        condition_tasks.wait(lock, [&]{
-            return !worker.busy;
-        });
+        if (worker.busy) {
+            condition_tasks.notify_all();
+            condition_tasks.wait(lock, [&]{
+                return !worker.busy;
+            });
+        }
 
         // put the declined tasks back, keeping their order
         while (!queue_tasks_unhandled.empty()) {
