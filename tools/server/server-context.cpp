@@ -5101,8 +5101,17 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        bool spec_ran = false;
+        bool spec_ok  = true;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            // When DFlash reads target features from the device buffer, queue embd-inject onto
+            // ctx_dft's stream BEFORE blocking on ctx_tgt so the GPU runs embd-inject immediately
+            // when ctx_tgt finishes, overlapping it with host sampling.
+            if (ret == 0 && spec && ctx_dft && llama_supports_embd_row(ctx_dft)) {
+                spec_ok  = common_speculative_process(spec.get(), batch.view);
+                spec_ran = true;
+            }
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
@@ -5177,10 +5186,12 @@ private:
         //       for now, always re-evaluate for simplicity
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
-            bool ok = true;
-            queue_tasks.yield_to_queue([&]() {
-                ok = common_speculative_process(spec.get(), batch.view);
-            });
+            bool ok = spec_ok;
+            if (!spec_ran) {
+                queue_tasks.yield_to_queue([&]() {
+                    ok = common_speculative_process(spec.get(), batch.view);
+                });
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");
