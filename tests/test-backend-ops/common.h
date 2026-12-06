@@ -310,6 +310,10 @@ struct test_case {
     }
 
     virtual ggml_tensor * build_graph(ggml_context * ctx) = 0;
+
+    virtual void build_forward(ggml_cgraph * gf, ggml_tensor * out) {
+        ggml_build_forward_expand(gf, out);
+    }
     virtual ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) {
         GGML_UNUSED(ctx_weights);
         return build_graph(ctx);

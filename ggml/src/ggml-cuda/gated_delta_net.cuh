@@ -40,3 +40,28 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
 void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
                                            ggml_cuda_gated_delta_net_fused_cache cache,
                                            ggml_cuda_gated_delta_net_prologue pro);
+
+// the conv, the q/k l2 norms and the gate/beta of a qwen linear-attention layer before its gated delta net,
+// and the gated rms norm after it, run by one kernel
+struct ggml_cuda_gdn_prep {
+    ggml_tensor *       gdn     = nullptr;
+    const ggml_tensor * cols    = nullptr; // the conv window then the new inputs, channels first
+    const ggml_tensor * conv_w  = nullptr;
+    const ggml_tensor * rms_q   = nullptr;
+    const ggml_tensor * scale_q = nullptr;
+    const ggml_tensor * rms_k   = nullptr;
+    const ggml_tensor * scale_k = nullptr;
+    const ggml_tensor * beta    = nullptr; // before the sigmoid
+    const ggml_tensor * alpha   = nullptr; // before the bias and the softplus
+    const ggml_tensor * dt      = nullptr;
+    const ggml_tensor * a       = nullptr;
+    const ggml_tensor * rms_o   = nullptr;
+    const ggml_tensor * norm_w  = nullptr;
+    const ggml_tensor * z       = nullptr; // before the sigmoid
+    ggml_tensor *       out     = nullptr;
+};
+
+bool ggml_cuda_gdn_prep_supported(int device, const ggml_cuda_gdn_prep & m);
+
+void ggml_cuda_op_gated_delta_net_prep(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_prep & m,
+                                       ggml_cuda_gated_delta_net_fused_cache cache);

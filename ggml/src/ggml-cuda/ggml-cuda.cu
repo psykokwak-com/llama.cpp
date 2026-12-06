@@ -91,6 +91,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
@@ -1023,14 +1024,68 @@ static bool ggml_cuda_h2d_staging_enabled() {
     return enabled;
 }
 
+// A kernel reading mapped pinned memory keeps the upload on the compute engine: on WDDM/WSL2 a kernel
+// waiting on a copy-engine transfer starts ~50us after the copy ends, versus ~2us after another kernel.
+static bool ggml_cuda_h2d_kernel_enabled() {
+    static const bool enabled = !ggml_cuda_env_flag("GGML_CUDA_DISABLE_H2D_KERNEL");
+    return enabled;
+}
+
+struct ggml_cuda_h2d_desc {
+    void *       dst;
+    const void * src;
+    uint32_t     size;
+};
+
+static constexpr int GGML_CUDA_H2D_BATCH = 32;
+
+struct ggml_cuda_h2d_batch {
+    ggml_cuda_h2d_desc d[GGML_CUDA_H2D_BATCH];
+};
+
+static __global__ void ggml_cuda_mapped_copy_batch(const __grid_constant__ ggml_cuda_h2d_batch b) {
+    const ggml_cuda_h2d_desc d = b.d[blockIdx.y];
+    const uint32_t stride = gridDim.x*blockDim.x;
+    if ((((uintptr_t) d.dst | (uintptr_t) d.src | d.size) & 15) == 0) {
+        uint4       * dst = (uint4       *) d.dst;
+        const uint4 * src = (const uint4 *) d.src;
+        for (uint32_t i = blockIdx.x*blockDim.x + threadIdx.x; i < d.size/16; i += stride) {
+            dst[i] = src[i];
+        }
+    } else {
+        char       * dst = (char       *) d.dst;
+        const char * src = (const char *) d.src;
+        for (uint32_t i = blockIdx.x*blockDim.x + threadIdx.x; i < d.size; i += stride) {
+            dst[i] = src[i];
+        }
+    }
+}
+
 struct ggml_cuda_h2d_staging {
     int         device = -1;
     char *      buf    = nullptr;
+    char *      buf_dev = nullptr;
     bool        failed = false;
     int         chunk  = 0;
     size_t      offset = 0;
     cudaEvent_t events[GGML_CUDA_H2D_STAGING_NCHUNKS]         = {};
     bool        event_recorded[GGML_CUDA_H2D_STAGING_NCHUNKS] = {};
+
+    ggml_cuda_h2d_batch pending        = {};
+    int                 n_pending      = 0;
+    uint32_t            max_pending    = 0;
+    cudaStream_t        pending_stream = nullptr;
+
+    void flush() {
+        if (n_pending == 0) {
+            return;
+        }
+        const int nblocks = (int) std::min<uint32_t>((max_pending + 255)/256, 64);
+        ggml_cuda_mapped_copy_batch<<<dim3(nblocks, n_pending), 256, 0, pending_stream>>>(pending);
+        CUDA_CHECK(cudaGetLastError());
+        n_pending   = 0;
+        max_pending = 0;
+    }
 
     ~ggml_cuda_h2d_staging() {
         if (device >= 0) {
@@ -1053,7 +1108,10 @@ struct ggml_cuda_h2d_staging {
         if (buf == nullptr) {
             device = dev;
             ggml_cuda_set_device(dev);
-            cudaError_t err = cudaHostAlloc(&buf, GGML_CUDA_H2D_STAGING_CHUNK * GGML_CUDA_H2D_STAGING_NCHUNKS, cudaHostAllocDefault);
+            cudaError_t err = cudaHostAlloc(&buf, GGML_CUDA_H2D_STAGING_CHUNK * GGML_CUDA_H2D_STAGING_NCHUNKS, cudaHostAllocMapped | cudaHostAllocPortable);
+            if (err == cudaSuccess) {
+                err = cudaHostGetDevicePointer((void **) &buf_dev, buf, 0);
+            }
             if (err != cudaSuccess) {
                 (void) cudaGetLastError();
                 failed = true;
@@ -1065,6 +1123,7 @@ struct ggml_cuda_h2d_staging {
         }
         const size_t aligned = (size + 15) & ~size_t(15);
         if (offset + aligned > GGML_CUDA_H2D_STAGING_CHUNK) {
+            flush();
             if (offset > 0) {
                 CUDA_CHECK(cudaEventRecord(events[chunk], stream));
                 event_recorded[chunk] = true;
@@ -1079,7 +1138,17 @@ struct ggml_cuda_h2d_staging {
         char * slot = buf + (size_t) chunk * GGML_CUDA_H2D_STAGING_CHUNK + offset;
         memcpy(slot, src_host, size);
         offset += aligned;
-        CUDA_CHECK(cudaMemcpyAsync(dst_dev, slot, size, cudaMemcpyHostToDevice, stream));
+        if (ggml_cuda_h2d_kernel_enabled()) {
+            if (n_pending == GGML_CUDA_H2D_BATCH || (n_pending > 0 && pending_stream != stream)) {
+                flush();
+            }
+            const bool v16 = (((uintptr_t) dst_dev | (uintptr_t) slot | size) & 15) == 0;
+            pending.d[n_pending++] = { dst_dev, buf_dev + (slot - buf), (uint32_t) size };
+            max_pending    = std::max<uint32_t>(max_pending, v16 ? (uint32_t) size/16 : (uint32_t) size);
+            pending_stream = stream;
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(dst_dev, slot, size, cudaMemcpyHostToDevice, stream));
+        }
         return true;
     }
 };
@@ -1094,6 +1163,15 @@ static ggml_cuda_h2d_staging * ggml_cuda_get_h2d_staging(const ggml_backend_cuda
         ptr = std::make_unique<ggml_cuda_h2d_staging>();
     }
     return ptr.get();
+}
+
+// launches the batched mapped copies queued by set_tensor_async, before anything else is queued on the stream
+static void ggml_cuda_h2d_flush(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_h2d_staging_mutex);
+    auto it = ggml_cuda_h2d_stagings.find(ctx);
+    if (it != ggml_cuda_h2d_stagings.end() && it->second->n_pending > 0) {
+        it->second->flush();
+    }
 }
 
 static void ggml_cuda_destroy_h2d_staging(ggml_backend_cuda_context * ctx) {
@@ -2462,16 +2540,19 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
             return;
         }
         // caller skipped stream sync assuming staged copy; sync here on rare fallback
+        ggml_cuda_h2d_flush(cuda_ctx);
         CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, s));
         CUDA_CHECK(cudaStreamSynchronize(s));
         return;
     }
 
+    ggml_cuda_h2d_flush(cuda_ctx);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_h2d_flush(cuda_ctx);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
@@ -2482,6 +2563,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_h2d_flush(cuda_ctx);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
@@ -2493,6 +2575,7 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
         size_t offset, size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_h2d_flush(cuda_ctx);
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
@@ -2516,6 +2599,8 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     // device -> device copy
     ggml_backend_cuda_context * cuda_ctx_src = (ggml_backend_cuda_context *) backend_src->context;
     ggml_backend_cuda_context * cuda_ctx_dst = (ggml_backend_cuda_context *) backend_dst->context;
+    ggml_cuda_h2d_flush(cuda_ctx_src);
+    ggml_cuda_h2d_flush(cuda_ctx_dst);
 
     ggml_backend_cuda_buffer_context * buf_ctx_src = (ggml_backend_cuda_buffer_context *) buf_src->context;
     ggml_backend_cuda_buffer_context * buf_ctx_dst = (ggml_backend_cuda_buffer_context *) buf_dst->context;
@@ -2570,6 +2655,7 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
 
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+    ggml_cuda_h2d_flush(cuda_ctx);
 
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
@@ -2747,7 +2833,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
 static int ggml_cuda_graph_chunk_size() {
     static const int chunk_size = [] {
         const char * env = getenv("GGML_CUDA_GRAPH_CHUNK_SIZE");
-        return env != nullptr ? atoi(env) : 512;
+        return env != nullptr ? atoi(env) : 2048;
     }();
     return chunk_size;
 }
@@ -2944,7 +3030,27 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
                 src1_cache.enabled = !src1_cache_disabled && !is_concurrent_event_active && node->op == GGML_OP_MUL_MAT;
 
-                int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                int nodes_to_skip = 0;
+                if (!ggml_cuda_fusion_disabled()) {
+                    // in a branch, a fusion ends with the branch
+                    int i_last = cgraph->n_nodes - 1;
+                    if (is_concurrent_event_active) {
+                        const auto it = concurrent_event->branch_last.find(node);
+                        if (it != concurrent_event->branch_last.end()) {
+                            i_last = i;
+                            while (i_last + 1 < cgraph->n_nodes && cgraph->nodes[i_last] != it->second) {
+                                ++i_last;
+                            }
+                        }
+                    }
+                    if (i_last + 1 < cgraph->n_nodes) {
+                        ggml_cgraph branch = *cgraph;
+                        branch.n_nodes = i_last + 1;
+                        nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, &branch, i);
+                    } else {
+                        nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                    }
+                }
 
                 src1_cache.enabled = false;
                 for (int k = i; k <= i + nodes_to_skip && src1_cache.src1; ++k) {
@@ -3028,7 +3134,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         const size_t n_inst = graph->instances.size();
         for (size_t i = 0; i < n_inst; ++i) {
             CUDA_CHECK(cudaGraphLaunch(graph->instances[i], cuda_ctx->stream()));
-            if (i == 0 || i + 1 == n_inst) {
+            static const bool flush_all = !ggml_cuda_env_flag("GGML_CUDA_GRAPH_FLUSH_ENDS");
+            if (flush_all || i == 0 || i + 1 == n_inst) {
                 // Flush the WDDM/driver command queue so chunk 0 starts executing while the host
                 // submits remaining chunks, and single-chunk async graphs dispatch immediately.
                 const cudaError_t qerr = cudaStreamQuery(cuda_ctx->stream());
@@ -3063,6 +3170,7 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_h2d_flush(cuda_ctx);
 
     ggml_cuda_set_device(cuda_ctx->device);
 
@@ -3131,6 +3239,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
 static void ggml_backend_cuda_event_record(ggml_backend_t backend, ggml_backend_event_t event) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+    ggml_cuda_h2d_flush(cuda_ctx);
 
     CUDA_CHECK(cudaEventRecord((cudaEvent_t)event->context, cuda_ctx->stream()));
 }
@@ -3139,6 +3248,7 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     if (ggml_backend_is_cuda(backend)) {
+        ggml_cuda_h2d_flush(cuda_ctx);
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
     } else {
 #if 0
@@ -3154,13 +3264,289 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
+// GGML_CUDA_GRAPH_OPT=2: a node whose result feeds independent chains of nodes (the fork) runs the chains on their own streams up to the
+// first node that reads all of them (the join). The chains are the connected components of the nodes in between, a tensor that some node
+// writes in place (a cache, a state) connects all nodes that touch it. Everything the region reads or writes stays allocated until the join.
+static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
+    const int n           = cgraph->n_nodes;
+    const int max_region  = 512;
+    const int max_streams = GGML_CUDA_MAX_STREAMS - 1;
+    static const bool debug = getenv("GGML_CUDA_GRAPH_OPT_DEBUG") != nullptr;
+    static const int  min_branch = getenv("GGML_CUDA_GRAPH_OPT_MIN_BRANCH") ? atoi(getenv("GGML_CUDA_GRAPH_OPT_MIN_BRANCH")) : 3;
+    static const int  max_rows   = getenv("GGML_CUDA_GRAPH_OPT_MAX_ROWS") ? atoi(getenv("GGML_CUDA_GRAPH_OPT_MAX_ROWS")) : 64;
+    static const size_t max_pinned = (getenv("GGML_CUDA_GRAPH_OPT_MAX_PIN_MB") ? atoi(getenv("GGML_CUDA_GRAPH_OPT_MAX_PIN_MB")) : 8) * size_t(1048576);
+
+    const auto is_view = [](const ggml_tensor * t) { return ggml_cuda_concurrent_event::is_view(t); };
+    const auto base_of = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
+
+    std::unordered_map<const ggml_tensor *, int> idx;
+    idx.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        idx[cgraph->nodes[i]] = i;
+    }
+
+    std::unordered_set<const ggml_tensor *> written;
+    for (int i = 0; i < n; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (!is_view(node) && node->view_src) {
+            written.insert(node->view_src);
+        }
+    }
+
+    auto & events = cuda_ctx->stream_context().concurrent_events;
+    int region_end = -1;
+
+    for (int f = 0; f + 2 < n; ++f) {
+        ggml_tensor * fork = cgraph->nodes[f];
+        if (f < region_end || is_view(fork)) {
+            continue;
+        }
+        // large batches are bound by compute, and the longer lifetimes would grow the compute buffer that they size
+        if (ggml_nrows(fork) > max_rows) {
+            continue;
+        }
+
+        // the readers of the fork (through views), then the first node after them that depends on all of them
+        const int end = std::min(n, f + 1 + max_region);
+        std::vector<char> of_fork(end - f, 0);
+        std::vector<int>  reader(end - f, -1);
+        of_fork[0] = 1;
+        int n_readers = 0;
+        for (int i = f + 1; i < end; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            bool reads_fork = false;
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const auto it = node->src[s] ? idx.find(node->src[s]) : idx.end();
+                reads_fork |= it != idx.end() && it->second >= f && it->second < i && of_fork[it->second - f];
+            }
+            if (reads_fork) {
+                if (is_view(node)) {
+                    of_fork[i - f] = 1;
+                } else {
+                    reader[i - f] = n_readers++;
+                }
+            }
+        }
+        if (n_readers < 2 || n_readers > 64) {
+            continue;
+        }
+        const uint64_t all = n_readers == 64 ? ~uint64_t(0) : (uint64_t(1) << n_readers) - 1;
+
+        std::vector<uint64_t> reach(end - f, 0);
+        int join = -1;
+        for (int i = f + 1; i < end && join < 0; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            uint64_t r = reader[i - f] >= 0 ? uint64_t(1) << reader[i - f] : 0;
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const auto it = node->src[s] ? idx.find(node->src[s]) : idx.end();
+                if (it != idx.end() && it->second > f && it->second < i) {
+                    r |= reach[it->second - f];
+                }
+            }
+            reach[i - f] = r;
+            if (r == all && reader[i - f] < 0 && !is_view(node)) {
+                join = i;
+            }
+        }
+        if (join < 0) {
+            continue;
+        }
+        // the fused gated delta net runs its prep nodes, so the branches join before them; its short branches (the state
+        // gathers, the beta/alpha matmul) still hide behind the long one
+        bool gdn_join = false;
+        if (cgraph->nodes[join]->op == GGML_OP_GATED_DELTA_NET && !ggml_cuda_fusion_disabled()) {
+            const int first = ggml_cuda_gdn_prep_first(cuda_ctx->device, cgraph, join);
+            if (first > f + 1) {
+                join     = first;
+                gdn_join = true;
+            }
+        }
+
+        const int nr = join - f - 1;
+        std::vector<int> parent(nr);
+        for (int r = 0; r < nr; ++r) {
+            parent[r] = r;
+        }
+        const auto find = [&](int x) {
+            while (parent[x] != x) {
+                parent[x] = parent[parent[x]];
+                x         = parent[x];
+            }
+            return x;
+        };
+        const auto unite = [&](int a, int b) {
+            a = find(a);
+            b = find(b);
+            if (a != b) {
+                parent[std::max(a, b)] = std::min(a, b);
+            }
+        };
+        std::unordered_map<const ggml_tensor *, int> first_touch;
+        for (int r = 0; r < nr; ++r) {
+            const ggml_tensor * node = cgraph->nodes[f + 1 + r];
+            const auto touch = [&](const ggml_tensor * t) {
+                const auto it = idx.find(t);
+                if (it != idx.end() && it->second > f && it->second < join) {
+                    unite(r, it->second - f - 1);
+                }
+                if (written.count(base_of(t))) {
+                    const auto ins = first_touch.emplace(base_of(t), r);
+                    if (!ins.second) {
+                        unite(r, ins.first->second);
+                    }
+                }
+            };
+            touch(node);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (node->src[s]) {
+                    touch(node->src[s]);
+                }
+            }
+        }
+
+        std::unordered_map<int, int> comp_of_root;
+        std::vector<int> comp(nr, -1);
+        for (int r = 0; r < nr; ++r) {
+            if (!is_view(cgraph->nodes[f + 1 + r])) {
+                comp[r] = comp_of_root.emplace(find(r), (int) comp_of_root.size()).first->second;
+            }
+        }
+        const int n_comp = (int) comp_of_root.size();
+        if (n_comp < 2) {
+            continue;
+        }
+
+        // a region with one long branch and only short ones gains little, and would hide the forks nested in its long branch
+        std::vector<int> comp_size(n_comp, 0);
+        for (int r = 0; r < nr; ++r) {
+            if (comp[r] >= 0) {
+                comp_size[comp[r]]++;
+            }
+        }
+        std::sort(comp_size.begin(), comp_size.end(), std::greater<int>());
+        if (comp_size[1] < (gdn_join ? 1 : min_branch)) {
+            if (debug) {
+                fprintf(stderr, "graph_opt: fork %d %s (%s) -> join %d %s: %d branches, sizes %d %d, skipped\n", f, fork->name, ggml_op_name(fork->op),
+                        join, cgraph->nodes[join]->name, n_comp, comp_size[0], comp_size[1]);
+            }
+            continue;
+        }
+        const int n_streams = std::min(n_comp, max_streams);
+        for (int r = 0; r < nr; ++r) {
+            if (comp[r] < 0) {
+                const auto it = comp_of_root.find(find(r));
+                comp[r] = it == comp_of_root.end() ? 0 : it->second;
+            }
+            comp[r] = std::min(comp[r], n_streams - 1);
+        }
+
+        // the region keeps its compute tensors allocated until the join, which must stay cheap
+        size_t pinned = 0;
+        {
+            std::unordered_set<const ggml_tensor *> seen;
+            const auto pin = [&](const ggml_tensor * t) {
+                const ggml_tensor * b = base_of(t);
+                if (b->buffer == nullptr && b->data == nullptr && seen.insert(b).second) {
+                    pinned += ggml_nbytes(b);
+                }
+            };
+            for (int r = 0; r < nr; ++r) {
+                const ggml_tensor * node = cgraph->nodes[f + 1 + r];
+                pin(node);
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (node->src[s]) {
+                        pin(node->src[s]);
+                    }
+                }
+            }
+        }
+        if (pinned > max_pinned) {
+            if (debug) {
+                fprintf(stderr, "graph_opt: fork %d %s (%s) -> join %d %s: pins %.1f MiB, skipped\n", f, fork->name, ggml_op_name(fork->op),
+                        join, cgraph->nodes[join]->name, pinned/1048576.0);
+            }
+            continue;
+        }
+
+        // the branches one after the other, each in its original order
+        std::vector<ggml_tensor *> order;
+        std::vector<int>           order_comp;
+        order.reserve(nr);
+        for (int c = 0; c < n_streams; ++c) {
+            for (int r = 0; r < nr; ++r) {
+                if (comp[r] == c) {
+                    order.push_back(cgraph->nodes[f + 1 + r]);
+                    order_comp.push_back(c);
+                }
+            }
+        }
+        GGML_ASSERT((int) order.size() == nr);
+
+        ggml_tensor * join_node = cgraph->nodes[join];
+        ggml_cuda_concurrent_event event(n_streams);
+        event.join_node = join_node;
+        std::vector<const ggml_tensor *> last(n_streams, nullptr);
+        for (int r = 0; r < nr; ++r) {
+            last[order_comp[r]] = order[r];
+        }
+        for (int r = 0; r < nr; ++r) {
+            ggml_tensor * node = order[r];
+            cgraph->nodes[f + 1 + r] = node;
+            event.stream_mapping[node] = order_comp[r] + 1;
+            event.branch_last[node]    = last[order_comp[r]];
+            event.original_order.push_back(node);
+
+            params->add_alloc_dep(params->user_data, node, join_node);
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (node->src[s]) {
+                    params->add_alloc_dep(params->user_data, node->src[s], join_node);
+                }
+            }
+        }
+
+        if (debug) {
+            fprintf(stderr, "graph_opt: fork %d %s (%s) -> join %d %s (%s): %d nodes, %d branches\n", f, fork->name, ggml_op_name(fork->op),
+                    join, join_node->name, ggml_op_name(join_node->op), nr, n_comp);
+        }
+        GGML_ASSERT(events.find(fork) == events.end());
+        events.emplace(fork, std::move(event));
+        region_end = join;
+    }
+
+    static std::unordered_set<int> dumped;
+    static const char * dump_prefix = getenv("GGML_CUDA_GRAPH_OPT_DUMP");
+    if (dump_prefix && n > 1000 && dumped.size() < 8 && dumped.insert(n).second) {
+        FILE * fo = fopen((std::string(dump_prefix) + "_" + std::to_string(n) + ".txt").c_str(), "w");
+        std::unordered_map<const ggml_tensor *, int> pos;
+        for (int i = 0; i < n; ++i) {
+            pos[cgraph->nodes[i]] = i;
+        }
+        for (int i = 0; fo && i < n; ++i) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            std::string srcs;
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (node->src[s]) {
+                    const auto it = pos.find(node->src[s]);
+                    srcs += " " + (it != pos.end() ? std::to_string(it->second) : std::string("L:") + node->src[s]->name);
+                }
+            }
+            fprintf(fo, "%d %s (%s) [%lld,%lld,%lld,%lld] <-%s\n", i, node->name, ggml_op_name(node->op),
+                    (long long) node->ne[0], (long long) node->ne[1], (long long) node->ne[2], (long long) node->ne[3], srcs.c_str());
+        }
+        if (fo) {
+            fclose(fo);
+        }
+    }
+}
+
 static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
-    static bool enable_graph_optimization = [] {
-        const char * env     = getenv("GGML_CUDA_GRAPH_OPT");
-        return env != nullptr && atoi(env) == 1;
+    static const int graph_opt_mode = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_OPT");
+        return env != nullptr ? atoi(env) : 0;
     }();
+    const bool enable_graph_optimization = graph_opt_mode == 1 || graph_opt_mode == 2;
 
     if (!ggml_cuda_fusion_disabled()) {
         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
@@ -3194,6 +3580,11 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 
     ggml_cuda_set_device(cuda_ctx->device);
+
+    if (graph_opt_mode == 2) {
+        ggml_cuda_graph_find_branches(cuda_ctx, cgraph, params);
+        return;
+    }
 
     // number of out-degrees for a particular node
     std::unordered_map<const ggml_tensor *, int> fan_out;

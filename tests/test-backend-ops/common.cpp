@@ -1287,7 +1287,7 @@ test_status_t test_case::eval(ggml_backend_t backend1,
     }
 
     // build graph
-    ggml_build_forward_expand(gf, out);
+    build_forward(gf, out);
 
     // add sentinels as graph nodes so that they are checked in the callback
     for (ggml_tensor * sentinel : sentinels) {
@@ -1472,7 +1472,7 @@ bool test_case::eval_perf(ggml_backend_t backend, const char * op_names_filter, 
 
     // build graph
     ggml_cgraph * gf = ggml_new_graph_custom(ctx.get(), graph_nodes, false);
-    ggml_build_forward_expand(gf, out);
+    build_forward(gf, out);
 
     // warmup run
     ggml_status status = ggml_backend_graph_compute(backend, gf);
@@ -1679,7 +1679,7 @@ bool test_case::eval_grad(ggml_backend_t backend, const char * op_names_filter, 
     }
     ggml_set_loss(out);
 
-    ggml_build_forward_expand(gf, out);
+    build_forward(gf, out);
     ggml_graph_cpy(gf, gb);
     ggml_build_backward_expand(ctx.get(), gb, nullptr);
     if (expect.size() != 1 || expect[0] != 0.0f) {

@@ -81,6 +81,9 @@ struct ggml_cuda_concurrent_event {
     // Used to restore grouping for fusion within streams
     std::vector<const ggml_tensor *> original_order;
 
+    // the last node of the branch of each node, a fusion must not reach past it
+    std::unordered_map<const ggml_tensor *, const ggml_tensor *> branch_last;
+
     const ggml_tensor * join_node;
 
     ggml_cuda_concurrent_event() = default;
@@ -104,6 +107,7 @@ struct ggml_cuda_concurrent_event {
     , n_streams(other.n_streams)
     , stream_mapping(std::move(other.stream_mapping))
     , original_order(std::move(other.original_order))
+    , branch_last(std::move(other.branch_last))
     , join_node(other.join_node) {
         other.fork_event = nullptr;
     }
@@ -111,6 +115,11 @@ struct ggml_cuda_concurrent_event {
     // 1. check if any branches write to overlapping memory ranges (except the join node)
     // 2. check whether all srcs are either within the branch or outside the nodes covered by ggml_cuda_concurrent_event
     // we assume all nodes have the same buffer
+    static bool is_view(const ggml_tensor * t) {
+        return ggml_is_empty(t) || t->op == GGML_OP_NONE || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE ||
+               t->op == GGML_OP_VIEW || t->op == GGML_OP_PERMUTE;
+    }
+
     bool is_valid() const {
         std::vector<std::vector<std::pair<int64_t, int64_t>>> write_ranges;
         write_ranges.resize(n_streams);
@@ -122,6 +131,10 @@ struct ggml_cuda_concurrent_event {
         const int64_t       join_end   = join_start + ggml_nbytes(join_t);
 
         for (const auto & [tensor, stream] : stream_mapping) {
+            // a view writes nothing
+            if (is_view(tensor)) {
+                continue;
+            }
             const ggml_tensor * t = tensor->view_src ? tensor->view_src : tensor;
             const int64_t       t_start = (int64_t) t->data;
             const int64_t       t_end   = t_start + ggml_nbytes(t);
@@ -148,6 +161,9 @@ struct ggml_cuda_concurrent_event {
             const int64_t       t_end   = t_start + ggml_nbytes(t);
 
             // skip tensors that overlap with join_node's buffer
+            if (is_view(tensor)) {
+                continue;
+            }
             if ((t_start <= join_start && join_start < t_end) || (join_start <= t_start && t_start < join_end)) {
                 continue;
             }

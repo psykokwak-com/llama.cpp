@@ -37,3 +37,6 @@ void ggml_cuda_convert_add_scratch(ggml_cgraph * cgraph, ggml_backend_graph_opti
 
 // [TAG_CONVERT_SCRATCH] the rows of src1 as type, written by its producer in this evaluation, or nullptr
 const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, const ggml_tensor * src1, ggml_type type);
+
+// the first of the prep nodes that the fused gated delta net at node j runs, when they are the nodes right before it, else -1
+int ggml_cuda_gdn_prep_first(int device, const ggml_cgraph * cgraph, int j);
