@@ -388,6 +388,53 @@ static void ggml_cpy_f32_iq4_nl_cuda(
         (cx, cdst, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13);
 }
 
+template <typename T>
+static __global__ void cpy_rows(const char * __restrict__ src, char * __restrict__ dst, const int64_t w, const int64_t n,
+        const int64_t spitch, const int64_t dpitch) {
+    for (int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
+        const int64_t r = i / w;
+        const int64_t c = i - r*w;
+        ((T *) (dst + r*dpitch))[c] = ((const T *) (src + r*spitch))[c];
+    }
+}
+
+template <typename T>
+static void cpy_rows_cuda(char * dst, size_t dpitch, const char * src, size_t spitch, size_t width, size_t height, cudaStream_t stream) {
+    const int64_t w  = width/sizeof(T);
+    const int64_t n  = w*height;
+    const int64_t nb = std::min<int64_t>((n + 255)/256, 4096);
+    cpy_rows<T><<<nb, 256, 0, stream>>>(src, dst, w, n, spitch, dpitch);
+}
+
+void ggml_cuda_memcpy_2d_d2d(char * dst, size_t dpitch, const char * src, size_t spitch, size_t width, size_t height, cudaStream_t stream) {
+    static const bool use_memcpy = getenv("GGML_CUDA_CPY_MEMCPY") != nullptr && atoi(getenv("GGML_CUDA_CPY_MEMCPY")) != 0;
+    if (width == 0 || height == 0) {
+        return;
+    }
+    if (use_memcpy) {
+        if (height == 1) {
+            CUDA_CHECK(cudaMemcpyAsync(dst, src, width, cudaMemcpyDeviceToDevice, stream));
+        } else {
+            CUDA_CHECK(cudaMemcpy2DAsync(dst, dpitch, src, spitch, width, height, cudaMemcpyDeviceToDevice, stream));
+        }
+        return;
+    }
+    if (height == 1) {
+        spitch = width;
+        dpitch = width;
+    }
+    const uintptr_t a = (uintptr_t) dst | (uintptr_t) src | width | spitch | dpitch;
+    if ((a & 15) == 0) {
+        cpy_rows_cuda<uint4>(dst, dpitch, src, spitch, width, height, stream);
+    } else if ((a & 7) == 0) {
+        cpy_rows_cuda<uint2>(dst, dpitch, src, spitch, width, height, stream);
+    } else if ((a & 3) == 0) {
+        cpy_rows_cuda<uint32_t>(dst, dpitch, src, spitch, width, height, stream);
+    } else {
+        cpy_rows_cuda<char>(dst, dpitch, src, spitch, width, height, stream);
+    }
+}
+
 // check if a same-type copy reduces to a 2D strided copy (height rows of width
 // contiguous bytes), so it can use cudaMemcpy2DAsync instead of the scalar kernel
 static bool ggml_cuda_cpy_as_memcpy_2d(const ggml_tensor * src0, const ggml_tensor * src1,
@@ -474,11 +521,10 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         } else
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
         {
-            CUDA_CHECK(cudaMemcpyAsync(src1_ddc, src0_ddc, ggml_nbytes(src0), cudaMemcpyDeviceToDevice, main_stream));
+            ggml_cuda_memcpy_2d_d2d(src1_ddc, ggml_nbytes(src0), src0_ddc, ggml_nbytes(src0), ggml_nbytes(src0), 1, main_stream);
         }
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
-        CUDA_CHECK(cudaMemcpy2DAsync(src1_ddc, mc_dpitch, src0_ddc, mc_spitch,
-                                     mc_width, mc_height, cudaMemcpyDeviceToDevice, main_stream));
+        ggml_cuda_memcpy_2d_d2d(src1_ddc, mc_dpitch, src0_ddc, mc_spitch, mc_width, mc_height, main_stream);
     } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F8_E4M3) {
         ggml_cpy_scalar_cuda<uint8_t, uint8_t>
             (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
