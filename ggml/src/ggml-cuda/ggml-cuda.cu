@@ -3025,8 +3025,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph && !cuda_graph_update_required) {
         // the chunks were launched during capture, otherwise launch them here
-        for (cudaGraphExec_t instance : graph->instances) {
-            CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
+        const size_t n_inst = graph->instances.size();
+        for (size_t i = 0; i < n_inst; ++i) {
+            CUDA_CHECK(cudaGraphLaunch(graph->instances[i], cuda_ctx->stream()));
+            if (i == 0 || i + 1 == n_inst) {
+                // Flush the WDDM/driver command queue so chunk 0 starts executing while the host
+                // submits remaining chunks, and single-chunk async graphs dispatch immediately.
+                const cudaError_t qerr = cudaStreamQuery(cuda_ctx->stream());
+                if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
+                    CUDA_CHECK(qerr);
+                }
+            }
         }
 #else
         GGML_UNUSED(graph_key);
