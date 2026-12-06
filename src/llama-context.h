@@ -168,7 +168,7 @@ struct llama_context {
     int decode(const llama_batch_ext & batch_inp);
 
     // see llama_process_gated()
-    int  process_gated(const llama_batch_ext & batch_inp);
+    int  process_gated(const llama_batch_ext & batch_inp, bool repos = false);
     int  process_commit(const llama_batch_ext * batch_inp);
     bool gate_pending() const { return gate_queued; }
 
@@ -489,6 +489,7 @@ private:
     bool                     gate_armed    = false;
     bool                     gate_usable   = false;
     bool                     gate_queued   = false;
+    bool                     gate_repos    = false;
     int32_t                  gate_n_redo   = 0;
     int32_t                  gate_n_warm   = 0; // consecutive decodes that reused the graph of the same ubatch size
     uint32_t                 gate_n_tokens = 0;

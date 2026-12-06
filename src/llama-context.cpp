@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -1203,6 +1204,10 @@ void llama_context::sched_reserve() {
 void llama_context::synchronize() {
     if (!sched) {
         return;
+    }
+
+    if (gate_queued && gate_repos) {
+        process_commit(nullptr);
     }
 
     ggml_backend_sched_synchronize(sched.get());
@@ -2589,6 +2594,10 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
 }
 
 int llama_context::decode(const llama_batch_ext & batch_inp) {
+    if (gate_queued && !gate_req) {
+        process_commit(nullptr);
+    }
+
     if (!memory) {
         LLAMA_LOG_DEBUG("%s: cannot decode batches with this context (calling encode() instead)\n", __func__);
         return encode(batch_inp);
@@ -5800,7 +5809,7 @@ static struct {
     }
 } g_gate_stats;
 
-int llama_context::process_gated(const llama_batch_ext & batch_inp) {
+int llama_context::process_gated(const llama_batch_ext & batch_inp, bool repos) {
     GGML_ASSERT(!gate_queued);
 
     if (!gate_init) {
@@ -5845,10 +5854,16 @@ int llama_context::process_gated(const llama_batch_ext & batch_inp) {
         }
     }
 
+    std::optional<llama_batch_ext> batch_free;
+    if (repos) {
+        batch_free.emplace(batch_inp);
+        batch_free->mem = nullptr;
+    }
+
     gate_req    = true;
     gate_armed  = false;
     gate_usable = false;
-    const int ret = decode(batch_inp);
+    const int ret = decode(repos ? *batch_free : batch_inp);
     gate_req = false;
 
     if (ret != 0) {
@@ -5862,6 +5877,7 @@ int llama_context::process_gated(const llama_batch_ext & batch_inp) {
     }
 
     gate_queued = true;
+    gate_repos  = repos;
     return 0;
 }
 
@@ -5874,17 +5890,24 @@ int llama_context::process_commit(const llama_batch_ext * batch_inp) {
     for (uint32_t i = 0; ok && i < gate_ubatch.n_tokens; ++i) {
         const auto & t = batch_inp->tokens[gate_ubatch.data->batch_idxs[i]];
         ok = t.id != LLAMA_TOKEN_NULL && !t.has_embd && t.embd_row < 0 && t.state_row < 0 &&
-            t.pos[0] == gate_ubatch.pos[i] && t.output == (gate_ubatch.output[i] != 0) &&
+            (gate_repos || t.pos[0] == gate_ubatch.pos[i]) && t.output == (gate_ubatch.output[i] != 0) &&
             t.seq_ids.size() == 1 && *t.seq_ids.begin() == gate_ubatch.seq_id[i][0];
         if (ok) {
             gate_ubatch.token[i] = t.id;
+            for (uint32_t j = 0; gate_repos && j < gate_ubatch.n_pos; ++j) {
+                gate_ubatch.pos[j*gate_ubatch.n_tokens + i] = j < 3 ? t.pos[0] : 0;
+            }
         }
     }
     const int64_t t0_us = ggml_time_us();
-    ok = ok && gate_mctx->set_tokens(gate_ubatch);
+    ok = ok && (gate_repos ? gate_mctx->reapply(gate_ubatch) : gate_mctx->set_tokens(gate_ubatch));
     const int64_t t1_us = ggml_time_us();
     if (ok) {
-        gate_res->set_token_inputs(&gate_ubatch);
+        if (gate_repos) {
+            gate_res->set_inputs(&gate_ubatch);
+        } else {
+            gate_res->set_token_inputs(&gate_ubatch);
+        }
     }
     const int64_t t2_us = ggml_time_us();
     if (gate_armed) {
@@ -5893,6 +5916,10 @@ int llama_context::process_commit(const llama_batch_ext * batch_inp) {
     }
     g_gate_stats.commit(ok, t1_us - t0_us, t2_us - t1_us, ggml_time_us() - t2_us);
 
+    if (!ok && gate_repos) {
+        synchronize();
+        gate_mctx->release(gate_ubatch);
+    }
     gate_mctx.reset();
     gate_res = nullptr;
 
@@ -5901,11 +5928,15 @@ int llama_context::process_commit(const llama_batch_ext * batch_inp) {
     }
 
     if (++gate_n_redo <= 8 || (gate_n_redo & (gate_n_redo - 1)) == 0) {
-        LLAMA_LOG_WARN("%s: gated decode kept only its first token (%d so far)\n", __func__, gate_n_redo);
+        LLAMA_LOG_WARN("%s: gated decode %s (%d so far)\n", __func__, gate_repos ? "dropped" : "kept only its first token", gate_n_redo);
     }
 
     const llama_seq_id s0 = gate_ubatch.seq_id[0][0];
     const llama_pos    p0 = gate_ubatch.pos[0];
+
+    if (gate_repos) {
+        return 1;
+    }
 
     if (batch_inp == nullptr) {
         synchronize();
@@ -5925,6 +5956,10 @@ int llama_context::process_commit(const llama_batch_ext * batch_inp) {
 
 int32_t llama_process_gated(llama_context * ctx, llama_batch_ext * batch) {
     return ctx->process_gated(*batch);
+}
+
+int32_t llama_process_gated_repos(llama_context * ctx, llama_batch_ext * batch) {
+    return ctx->process_gated(*batch, true);
 }
 
 int32_t llama_process_commit(llama_context * ctx, llama_batch_ext * batch) {

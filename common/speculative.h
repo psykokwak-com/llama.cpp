@@ -97,6 +97,10 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
+// queue the next draft of seq_id on the device before its first token and position are known, at pos, the lowest
+// position it can start at; the next common_speculative_draft() commits it; returns false when the drafter cannot
+bool common_speculative_draft_early(common_speculative * spec, llama_seq_id seq_id, llama_pos pos);
+
 // run cb in the next common_speculative_draft() right after the drafter's graph is queued, before waiting for it
 // drafters that do not support it never call it
 void common_speculative_set_on_launched(std::function<void()> cb);

@@ -5171,7 +5171,8 @@ private:
         bool spec_ok  = true;
         queue_tasks.yield_to_queue([&]() {
             common_spec_prof_mark(COMMON_SPEC_PROF_TGT_BEGIN);
-            ret = llama_process_gate_pending(ctx_tgt) ? llama_process_commit(ctx_tgt, batch.view.get()) : 1;
+            const bool tgt_gated = llama_process_gate_pending(ctx_tgt);
+            ret = tgt_gated ? llama_process_commit(ctx_tgt, batch.view.get()) : 1;
             if (ret == 2) {
                 gate_first_only_slot = batch.tokens[off].id_slot;
                 ret = 0;
@@ -5185,6 +5186,9 @@ private:
             if (ret == 0 && spec && ctx_dft && llama_supports_embd_row(ctx_dft)) {
                 spec_ok  = common_speculative_process(spec.get(), batch.view);
                 spec_ran = true;
+                if (spec_ok && tgt_gated) {
+                    common_speculative_draft_early(spec.get(), batch.tokens[off].id_slot, batch.tokens[off].pos[0] + 1);
+                }
             }
             common_spec_prof_mark(COMMON_SPEC_PROF_INJECT_QUEUED);
             if (ret == 0 && has_output) {

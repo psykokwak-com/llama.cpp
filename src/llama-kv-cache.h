@@ -287,6 +287,9 @@ public:
 
     void set_tokens(const llama_ubatch & ubatch);
 
+    bool reapply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+    void release_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
+
 private:
     const llama_model & model;
     const llama_hparams & hparams;
@@ -487,6 +490,8 @@ public:
     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
 
     bool set_tokens(const llama_ubatch & ubatch) const override;
+    bool reapply(const llama_ubatch & ubatch) override;
+    void release(const llama_ubatch & ubatch) override;
 
 private:
     llama_memory_status status;

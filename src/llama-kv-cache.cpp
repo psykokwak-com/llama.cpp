@@ -2243,6 +2243,75 @@ void llama_kv_cache::set_tokens(const llama_ubatch & ubatch) {
     }
 }
 
+bool llama_kv_cache::reapply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    if (other || ubatch.n_tokens != sinfo.n_stream()*sinfo.size()) {
+        return false;
+    }
+
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        const auto & cells = v_cells[sinfo.strm[s]];
+        for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
+            const uint32_t i   = s*sinfo.size() + ii;
+            const auto     idx = sinfo.idxs[s][ii];
+            if (!cells.is_empty(idx) && (ubatch.n_seq_id[i] != 1 || cells.seq_count(idx) != 1 || !cells.seq_has(idx, ubatch.seq_id[i][0]))) {
+                return false;
+            }
+        }
+    }
+
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        auto & cells = v_cells[sinfo.strm[s]];
+        for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
+            const uint32_t i   = s*sinfo.size() + ii;
+            const auto     idx = sinfo.idxs[s][ii];
+
+            if (!cells.is_empty(idx)) {
+                cells.rm(idx);
+            }
+            cells.pos_set(idx, ubatch.pos[i]);
+
+            if (ubatch.is_pos_2d() || ubatch.token || hparams.ple_n_heads > 0) {
+                llama_kv_cell_ext ext;
+                if (ubatch.is_pos_2d()) {
+                    ext.x = ubatch.pos[i + ubatch.n_tokens*2];
+                    ext.y = ubatch.pos[i + ubatch.n_tokens];
+                }
+                const bool is_embd = !ubatch.token || (ubatch.is_mixed() && ubatch.type[i]);
+                if (!is_embd) {
+                    ext.tok = ubatch.token[i];
+                } else if (hparams.ple_n_heads > 0) {
+                    ext.tok = hparams.ple_embd_token;
+                }
+                cells.ext_set(idx, ext);
+            }
+
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; j++) {
+                cells.seq_add(idx, ubatch.seq_id[i][j]);
+            }
+        }
+        v_heads[sinfo.strm[s]] = std::min(v_heads[sinfo.strm[s]], sinfo.idxs[s].front());
+    }
+
+    return true;
+}
+
+void llama_kv_cache::release_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
+    if (other || ubatch.n_tokens != sinfo.n_stream()*sinfo.size()) {
+        return;
+    }
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        auto & cells = v_cells[sinfo.strm[s]];
+        for (uint32_t ii = 0; ii < sinfo.size(); ++ii) {
+            const uint32_t i   = s*sinfo.size() + ii;
+            const auto     idx = sinfo.idxs[s][ii];
+            if (!cells.is_empty(idx) && cells.seq_count(idx) == 1 && cells.seq_has(idx, ubatch.seq_id[i][0])) {
+                cells.rm(idx);
+            }
+        }
+        v_heads[sinfo.strm[s]] = std::min(v_heads[sinfo.strm[s]], sinfo.idxs[s].front());
+    }
+}
+
 size_t llama_kv_cache::total_size() const {
     size_t size = 0;
 
@@ -3305,6 +3374,20 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     kv->get_prev_tokens(ubatch, n, res);
+}
+
+bool llama_kv_cache_context::reapply(const llama_ubatch & ubatch) {
+    if (sinfos.size() != 1 || !kv->reapply_ubatch(sinfos[0], ubatch)) {
+        return false;
+    }
+    i_cur = 0;
+    return true;
+}
+
+void llama_kv_cache_context::release(const llama_ubatch & ubatch) {
+    if (sinfos.size() == 1) {
+        kv->release_ubatch(sinfos[0], ubatch);
+    }
 }
 
 bool llama_kv_cache_context::set_tokens(const llama_ubatch & ubatch) const {

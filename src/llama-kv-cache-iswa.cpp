@@ -332,6 +332,19 @@ bool llama_kv_cache_iswa_context::apply() {
     return res;
 }
 
+bool llama_kv_cache_iswa_context::reapply(const llama_ubatch & ubatch) {
+    if (!ctx_base->reapply(ubatch) || !ctx_swa->reapply(ubatch)) {
+        return false;
+    }
+    i_next = 0;
+    return true;
+}
+
+void llama_kv_cache_iswa_context::release(const llama_ubatch & ubatch) {
+    ctx_base->release(ubatch);
+    ctx_swa ->release(ubatch);
+}
+
 llama_memory_status llama_kv_cache_iswa_context::get_status() const {
     return status;
 }

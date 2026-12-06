@@ -133,6 +133,9 @@ public:
     llama_memory_status  get_status() const override;
     const llama_ubatch & get_ubatch() const override;
 
+    bool reapply(const llama_ubatch & ubatch) override;
+    void release(const llama_ubatch & ubatch) override;
+
     //
     // llama_kv_cache_iswa_context specific API
     //

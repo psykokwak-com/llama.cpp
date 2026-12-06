@@ -98,6 +98,12 @@ struct llama_memory_context_i {
 
     // overwrite the token ids stored for the tokens of an applied ubatch, return false if unsupported
     virtual bool set_tokens(const llama_ubatch & ubatch) const { (void) ubatch; return false; }
+
+    // place the applied ubatch again, with new positions, in the cells it took, which must hold nothing else by now
+    virtual bool reapply(const llama_ubatch & ubatch) { (void) ubatch; return false; }
+
+    // free the cells the applied ubatch took that still hold only its sequence
+    virtual void release(const llama_ubatch & ubatch) { (void) ubatch; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;

@@ -226,6 +226,8 @@ struct common_speculative_impl {
 
     virtual void draft(common_speculative_draft_params_vec & dparams) = 0;
 
+    virtual bool draft_early(llama_seq_id /*seq_id*/, llama_pos /*pos*/) { return false; }
+
     virtual void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) = 0;
 
     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
@@ -1732,6 +1734,37 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
 
+    // the noise block of seq_id queued behind a device gate at placeholder positions, committed by the next draft()
+    llama_seq_id early_seq = -1;
+
+    bool draft_early(llama_seq_id seq_id, llama_pos pos) override {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_SPEC_EARLY_DRAFT");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        auto * ctx_dft = params.ctx_dft;
+        if (!enabled || llama_process_gate_pending(ctx_dft)) {
+            return false;
+        }
+        if (pos <= 0 || pos > llama_memory_seq_pos_max(llama_get_memory(ctx_dft), seq_id) + 1) {
+            return false;
+        }
+        batch.clear();
+        for (int32_t i = 0; i <= params.n_max; ++i) {
+            batch.add(mask_token_id, pos + i, seq_id, false);
+        }
+        const int ret = llama_process_gated_repos(ctx_dft, batch.get());
+        if (ret != 0) {
+            static int n_log = 0;
+            if (n_log++ < 3) {
+                LOG_WRN("%s: gated draft not queued, ret = %d\n", __func__, ret);
+            }
+            return false;
+        }
+        early_seq = seq_id;
+        return true;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -1764,7 +1797,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         }
 
         // decode all sequence's noise block in a single batch
-        int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        int ret = 1;
+        if (llama_process_gate_pending(ctx_dft)) {
+            const bool match = early_seq >= 0 && i_block_beg[early_seq] == 0 && (int32_t) batch.size() == n_block[early_seq];
+            ret = llama_process_commit(ctx_dft, match ? batch.get() : nullptr);
+        }
+        early_seq = -1;
+        if (ret != 0) {
+            ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+        }
         if (ret != 0) {
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
@@ -3652,6 +3693,13 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
     }
 
     return result;
+}
+
+bool common_speculative_draft_early(common_speculative * spec, llama_seq_id seq_id, llama_pos pos) {
+    if (spec == nullptr || spec->impls.size() != 1) {
+        return false;
+    }
+    return spec->impls[0]->draft_early(seq_id, pos);
 }
 
 void common_speculative_draft(common_speculative * spec) {

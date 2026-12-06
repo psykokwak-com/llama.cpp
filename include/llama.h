@@ -1130,6 +1130,12 @@ extern "C" {
                                 struct llama_context * ctx,
                               struct llama_batch_ext * batch);
 
+    // As llama_process_gated(), but the committed batch may move the tokens to other positions, so the gated positions
+    // are not checked against the memory; the tokens keep their cells. A failed commit drops it and returns 1
+    LLAMA_API int32_t llama_process_gated_repos(
+                                struct llama_context * ctx,
+                              struct llama_batch_ext * batch);
+
     // Release the gated decode with the final batch, which must match it in everything but the token ids
     // Returns 0 when the queued decode used the batch, 2 when only the output of its first token is valid
     // (the batch must start with the gated first token; the caller rejects the rest, removing their positions)
