@@ -1094,6 +1094,7 @@ static void llama_sampler_greedy_backend_apply(
     }
 
     data->sampled = curl;
+    data->logits  = nullptr;
 }
 
 static struct llama_sampler_i llama_sampler_greedy_i = {

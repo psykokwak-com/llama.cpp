@@ -240,6 +240,7 @@ struct common_sampler {
     struct llama_sampler * grmr;
     struct llama_sampler * rbudget;
     struct llama_sampler * chain;
+    struct llama_sampler * backend_prefilter = nullptr;
 
     ring_buffer<llama_token> prev;
 
@@ -384,11 +385,12 @@ static bool common_sampler_penalties_argmax(const common_params_sampling & param
 }
 
 static bool common_sampler_can_argmax(const common_params_sampling & params, const llama_sampler * grmr, const llama_sampler * rbudget, bool & penalties) {
+    GGML_UNUSED(rbudget);
     penalties = false;
     if (!common_sampler_greedy_fast_enabled()) {
         return false;
     }
-    if (grmr != nullptr || rbudget != nullptr || params.mirostat != 0 || params.n_probs != 0 || params.samplers.empty()) {
+    if (grmr != nullptr || params.mirostat != 0 || params.n_probs != 0 || params.samplers.empty()) {
         return false;
     }
     const bool greedy =
@@ -764,18 +766,19 @@ struct common_sampler * common_sampler_init(
     }
 
     auto * result = new common_sampler {
-        /* .params           = */ params,
-        /* .grmr             = */ grmr,
-        /* .rbudget          = */ rbudget,
-        /* .chain            = */ chain,
-        /* .prev             = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
-        /* .cur              = */ {},
-        /* .cur_p            = */ {},
+        /* .params            = */ params,
+        /* .grmr              = */ grmr,
+        /* .rbudget           = */ rbudget,
+        /* .chain             = */ chain,
+        /* .backend_prefilter = */ nullptr,
+        /* .prev              = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+        /* .cur               = */ {},
+        /* .cur_p             = */ {},
         // mix it, the chain and the draft are seeded from this one too
-        /* .rng              = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
-        /* .direct_top_k     = */ direct_top_k,
-        /* .direct_top_k_ban = */ std::move(direct_top_k_ban),
-        /* .greedy           = */ {},
+        /* .rng               = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .direct_top_k      = */ direct_top_k,
+        /* .direct_top_k_ban  = */ std::move(direct_top_k_ban),
+        /* .greedy            = */ {},
     };
 
     result->greedy.on = common_sampler_can_argmax(params, grmr, rbudget, result->greedy.penalties);
@@ -791,6 +794,22 @@ struct common_sampler * common_sampler_init(
         });
     }
 
+    static const bool disable_auto_gpu_sample =
+        getenv("GGML_DISABLE_AUTO_GPU_SAMPLE") != nullptr && atoi(getenv("GGML_DISABLE_AUTO_GPU_SAMPLE")) != 0;
+    if (!disable_auto_gpu_sample && !grmr && params.n_probs == 0 && !params.backend_sampling) {
+        if (result->greedy.on && !result->greedy.penalties && result->greedy.bias.empty()) {
+            auto sparams = llama_sampler_chain_default_params();
+            sparams.no_perf = true;
+            result->backend_prefilter = llama_sampler_chain_init(sparams);
+            llama_sampler_chain_add(result->backend_prefilter, llama_sampler_init_greedy());
+        } else if (!result->greedy.on && result->direct_top_k > 0 && result->direct_top_k_ban.empty() && params.mirostat == 0) {
+            auto sparams = llama_sampler_chain_default_params();
+            sparams.no_perf = true;
+            result->backend_prefilter = llama_sampler_chain_init(sparams);
+            llama_sampler_chain_add(result->backend_prefilter, llama_sampler_init_top_k(result->direct_top_k));
+        }
+    }
+
     return result;
 }
 
@@ -802,6 +821,7 @@ void common_sampler_free(struct common_sampler * gsmpl) {
     llama_sampler_free(gsmpl->grmr);
     llama_sampler_free(gsmpl->rbudget);
     llama_sampler_free(gsmpl->chain);
+    llama_sampler_free(gsmpl->backend_prefilter);
 
     delete gsmpl;
 }
@@ -865,17 +885,18 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     return new common_sampler {
-        /* .params           = */ gsmpl->params,
-        /* .grmr             = */ llama_sampler_clone(gsmpl->grmr),
-        /* .rbudget          = */ llama_sampler_clone(gsmpl->rbudget),
-        /* .chain            = */ llama_sampler_clone(gsmpl->chain),
-        /* .prev             = */ gsmpl->prev,
-        /* .cur              = */ gsmpl->cur,
-        /* .cur_p            = */ gsmpl->cur_p,
-        /* .rng              = */ gsmpl->rng,
-        /* .direct_top_k     = */ gsmpl->direct_top_k,
-        /* .direct_top_k_ban = */ gsmpl->direct_top_k_ban,
-        /* .greedy           = */ gsmpl->greedy,
+        /* .params            = */ gsmpl->params,
+        /* .grmr              = */ llama_sampler_clone(gsmpl->grmr),
+        /* .rbudget           = */ llama_sampler_clone(gsmpl->rbudget),
+        /* .chain             = */ llama_sampler_clone(gsmpl->chain),
+        /* .backend_prefilter = */ llama_sampler_clone(gsmpl->backend_prefilter),
+        /* .prev              = */ gsmpl->prev,
+        /* .cur               = */ gsmpl->cur,
+        /* .cur_p             = */ gsmpl->cur_p,
+        /* .rng               = */ gsmpl->rng,
+        /* .direct_top_k      = */ gsmpl->direct_top_k,
+        /* .direct_top_k_ban  = */ gsmpl->direct_top_k_ban,
+        /* .greedy            = */ gsmpl->greedy,
     };
 }
 
@@ -955,6 +976,14 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     }
 
     return gsmpl->chain;
+}
+
+struct llama_sampler * common_sampler_get_backend_prefilter(const struct common_sampler * gsmpl) {
+    if (!gsmpl) {
+        return nullptr;
+    }
+
+    return gsmpl->backend_prefilter;
 }
 
 uint64_t common_sampler_n_argmax(const struct common_sampler * gsmpl) {
@@ -1100,7 +1129,41 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    if (gsmpl->greedy.on && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+    if (rbudget) {
+        const llama_token forced = common_reasoning_budget_get_forced_token(rbudget);
+        if (forced != LLAMA_TOKEN_NULL) {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{ forced, 0.0f, 1.0f };
+            gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+            return forced;
+        }
+    }
+
+    id = llama_get_sampled_token_ith(ctx, idx);
+    if (id != LLAMA_TOKEN_NULL) {
+        LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
+
+        GGML_ASSERT(!gsmpl->grmr && "using grammar in combination with backend sampling is not supported");
+
+        if (llama_get_sampled_probs_ith(ctx, idx) != nullptr || llama_get_sampled_logits_ith(ctx, idx) != nullptr) {
+            gsmpl->set_logits(ctx, idx, false);
+            for (size_t i = 0; i < cur_p.size; ++i) {
+                if (cur_p.data[i].id == id) {
+                    cur_p.selected = i;
+                    break;
+                }
+            }
+        } else {
+            gsmpl->cur.resize(1);
+            gsmpl->cur[0] = llama_token_data{ id, 0.0f, 1.0f };
+            gsmpl->cur_p  = { gsmpl->cur.data(), 1, 0, true };
+            gsmpl->greedy.n_sampled++;
+        }
+
+        return id;
+    }
+
+    if (gsmpl->greedy.on &&
             llama_get_sampled_probs_ith(ctx, idx) == nullptr && llama_get_sampled_logits_ith(ctx, idx) == nullptr) {
         const float * logits = llama_get_logits_ith(ctx, idx);
         GGML_ASSERT(logits != nullptr);
@@ -1113,28 +1176,6 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
         (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING);
 
     gsmpl->set_logits(ctx, idx, allow_direct_top_k);
-
-    // Check if a backend sampler has already sampled a token in which case we
-    // return that token id directly.
-    {
-        id = llama_get_sampled_token_ith(ctx, idx);
-
-        if (id != LLAMA_TOKEN_NULL) {
-            LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
-
-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
-            GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
-
-            for (size_t i = 0; i < cur_p.size; ++i) {
-                if (cur_p.data[i].id == id) {
-                    cur_p.selected = i;
-                    break;
-                }
-            }
-
-            return id;
-        }
-    }
 
     // apply reasoning budget first
     llama_sampler_apply(rbudget, &cur_p);
