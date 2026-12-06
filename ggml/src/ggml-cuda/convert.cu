@@ -7,6 +7,8 @@
 #include "dequantize.cuh"
 
 #include <cstdint>
+#include <mutex>
+#include <vector>
 
 #define CUDA_Q8_0_NE_ALIGN 2048
 
@@ -125,6 +127,29 @@ static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t
     }
 }
 
+static __device__ __forceinline__ void dequantize_q4_0_f16_store4(const block_q4_0 * __restrict__ x, half * __restrict__ y, const int64_t il) {
+    const float d  = __half2float(x->d);
+    const float dm = -8.0f * d;
+
+    const uint16_t * q16 = (const uint16_t *) (x->qs + 4*il);
+    const uint32_t q4 = (uint32_t) q16[0] | ((uint32_t) q16[1] << 16);
+
+    const half2 lo0 = __floats2half2_rn(fmaf(d, (float) ((q4 >>  0) & 0xF), dm), fmaf(d, (float) ((q4 >>  8) & 0xF), dm));
+    const half2 lo1 = __floats2half2_rn(fmaf(d, (float) ((q4 >> 16) & 0xF), dm), fmaf(d, (float) ((q4 >> 24) & 0xF), dm));
+    const half2 hi0 = __floats2half2_rn(fmaf(d, (float) ((q4 >>  4) & 0xF), dm), fmaf(d, (float) ((q4 >> 12) & 0xF), dm));
+    const half2 hi1 = __floats2half2_rn(fmaf(d, (float) ((q4 >> 20) & 0xF), dm), fmaf(d, (float) ((q4 >> 28) & 0xF), dm));
+
+    uint2 out_lo;
+    out_lo.x = *reinterpret_cast<const uint32_t *>(&lo0);
+    out_lo.y = *reinterpret_cast<const uint32_t *>(&lo1);
+    uint2 out_hi;
+    out_hi.x = *reinterpret_cast<const uint32_t *>(&hi0);
+    out_hi.y = *reinterpret_cast<const uint32_t *>(&hi1);
+
+    *reinterpret_cast<uint2 *>(y +  0) = out_lo;
+    *reinterpret_cast<uint2 *>(y + 16) = out_hi;
+}
+
 // rows of ne00 elements, block (x, y) converts part y of row rows[x] (row 0 for x == n_rows, nothing for negative entries)
 static __global__ void dequantize_block_q4_0_f16_rows(
         const void * __restrict__ vx, half * __restrict__ yy,
@@ -150,16 +175,44 @@ static __global__ void dequantize_block_q4_0_f16_rows(
     const block_q4_0 * x = (const block_q4_0 *) vx + row*nb_row + ib;
     half * y = yy + row*ne00 + 256*ipart + 32*ir + 4*il;
 
-    const float d  = __half2float(x->d);
-    const float dm = -8*d;
+    dequantize_q4_0_f16_store4(x, y, il);
+}
 
-    const uint8_t * q = x->qs + 4*il;
-
-#pragma unroll
-    for (int l = 0; l < 4; ++l) {
-        y[l +  0] = ggml_cuda_cast<half>(d * (q[l] & 0xF) + dm);
-        y[l + 16] = ggml_cuda_cast<half>(d * (q[l] >>  4) + dm);
+// Deduplicated row dequantization: one block handles all parts of rows[blockIdx.x], skipping duplicate rows via bitmap.
+static __global__ void dequantize_block_q4_0_f16_rows_dedup(
+        const void * __restrict__ vx, half * __restrict__ yy,
+        const int64_t ne00, const int64_t ne01,
+        const int32_t * __restrict__ rows, const int64_t n_rows,
+        uint32_t * __restrict__ seen) {
+    const int64_t row = blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
+    if (row < 0 || row >= ne01) {
+        return;
     }
+
+    __shared__ int claimed;
+    if (threadIdx.x == 0) {
+        const uint32_t bit = 1u << (row & 31);
+        claimed = ((atomicOr(&seen[row >> 5], bit) & bit) == 0);
+    }
+    __syncthreads();
+    if (!claimed) {
+        return;
+    }
+
+    const int64_t nb_row = ne00 / QK4_0;
+    const int64_t ipart  = threadIdx.x / 32;
+    const int64_t tid    = threadIdx.x % 32;
+    const int64_t il     = tid / 8;
+    const int64_t ir     = tid % 8;
+    const int64_t ib     = 8*ipart + ir;
+    if (ib >= nb_row) {
+        return;
+    }
+
+    const block_q4_0 * x = (const block_q4_0 *) vx + row*nb_row + ib;
+    half * y = yy + row*ne00 + 256*ipart + 32*ir + 4*il;
+
+    dequantize_q4_0_f16_store4(x, y, il);
 }
 
 template<typename dst_t>
@@ -368,6 +421,39 @@ static void dequantize_row_q4_0_cuda(const void * vx, dst_t * y, const int64_t k
     dequantize_block_q4_0<<<nb, 32, 0, stream>>>(vx, y, nb32);
 }
 
+// Per-stream 64 KiB deduplication bitmap (covers up to 524,288 KV rows) for sparse Q4_0 row dequantization.
+static uint32_t * dequantize_q4_0_rows_seen_bitmap(const int device, cudaStream_t stream, const int64_t ne01) {
+    constexpr int64_t MAX_ROWS = 524288;
+    constexpr size_t  NBYTES   = (MAX_ROWS / 32) * sizeof(uint32_t);
+    if (ne01 <= 0 || ne01 > MAX_ROWS) {
+        return nullptr;
+    }
+    struct entry {
+        int          device = -1;
+        cudaStream_t stream = nullptr;
+        uint32_t   * ptr    = nullptr;
+    };
+    static std::mutex mtx;
+    static std::vector<entry> cache;
+
+    std::lock_guard<std::mutex> lock(mtx);
+    for (const auto & e : cache) {
+        if (e.device == device && e.stream == stream) {
+            return e.ptr;
+        }
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess || cap_status != cudaStreamCaptureStatusNone) {
+        return nullptr;
+    }
+    uint32_t * ptr = nullptr;
+    if (cudaMalloc(&ptr, NBYTES) != cudaSuccess) {
+        return nullptr;
+    }
+    cache.push_back({device, stream, ptr});
+    return ptr;
+}
+
 // for ne01 contiguous rows of ne00 elements, converts only the rows in rows[0..n_rows) and row 0
 static void dequantize_block_q4_0_f16_rows_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
         const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
@@ -377,6 +463,21 @@ static void dequantize_block_q4_0_f16_rows_cuda(const void * vx, half * y, const
     if ((n_rows + 1)*nparts >= nparts_all || nparts > 65535 || ne00 % QK4_0 != 0) {
         dequantize_row_q4_0_cuda<half>(vx, y, ne00*ne01, stream);
         return;
+    }
+    if (n_rows >= 256 && nparts <= 8) {
+        int device = 0;
+        if (cudaGetDevice(&device) == cudaSuccess) {
+            uint32_t * seen = dequantize_q4_0_rows_seen_bitmap(device, stream, ne01);
+            if (seen != nullptr) {
+                const size_t nwords = (size_t) ((ne01 + 31) / 32);
+                CUDA_CHECK(cudaMemsetAsync(seen, 0, nwords * sizeof(uint32_t), stream));
+                const dim3 num_blocks((unsigned int) (n_rows + 1), 1, 1);
+                const dim3 block_dims((unsigned int) (32 * nparts), 1, 1);
+                dequantize_block_q4_0_f16_rows_dedup<<<num_blocks, block_dims, 0, stream>>>(
+                    vx, y, ne00, ne01, rows, n_rows, seen);
+                return;
+            }
+        }
     }
     const dim3 num_blocks(n_rows + 1, nparts, 1);
     dequantize_block_q4_0_f16_rows<<<num_blocks, 32, 0, stream>>>(vx, y, ne00, ne01, rows, n_rows);
