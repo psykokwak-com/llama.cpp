@@ -69,6 +69,130 @@ static __global__ void argmax_f32(
     }
 }
 
+static __device__ __forceinline__ void argmax_update(float & maxval, int & argmax, const float val, const int col) {
+    if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
+        maxval = val;
+        argmax = col;
+    }
+}
+
+static __global__ void argmax_f32_stage1(
+        const float * __restrict__ x,
+        float * __restrict__ part_val,
+        int32_t * __restrict__ part_idx,
+        const int64_t ncols,
+        const int blocks_per_row) {
+    const int64_t row = blockIdx.y;
+    const int blk     = blockIdx.x;
+    const int tid     = threadIdx.x;
+
+    const float * rowx   = x + row * ncols;
+    const int64_t stride = (int64_t) blocks_per_row * blockDim.x;
+
+    float maxval = -INFINITY;
+    int   argmax = -1;
+
+    if ((((uintptr_t) rowx) & 15u) == 0 && (ncols & 3) == 0) {
+        const float4 * rowx4 = (const float4 *) rowx;
+        const int64_t ncols4 = ncols >> 2;
+        for (int64_t c4 = (int64_t) blk * blockDim.x + tid; c4 < ncols4; c4 += stride) {
+            const float4 v = rowx4[c4];
+            const int base = (int) (c4 << 2);
+            argmax_update(maxval, argmax, v.x, base + 0);
+            argmax_update(maxval, argmax, v.y, base + 1);
+            argmax_update(maxval, argmax, v.z, base + 2);
+            argmax_update(maxval, argmax, v.w, base + 3);
+        }
+    } else {
+        for (int64_t col = (int64_t) blk * blockDim.x + tid; col < ncols; col += stride) {
+            argmax_update(maxval, argmax, rowx[col], (int) col);
+        }
+    }
+
+#pragma unroll
+    for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+        const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+        const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
+        argmax_update(maxval, argmax, val, col);
+    }
+
+    const int n_warps = blockDim.x / WARP_SIZE;
+    const int lane_id = tid % WARP_SIZE;
+    const int warp_id = tid / WARP_SIZE;
+    if (n_warps > 1) {
+        constexpr int max_warps = 1024 / WARP_SIZE;
+        __shared__ float shared_maxval[max_warps];
+        __shared__ int   shared_argmax[max_warps];
+        if (lane_id == 0) {
+            shared_maxval[warp_id] = maxval;
+            shared_argmax[warp_id] = argmax;
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            maxval = lane_id < n_warps ? shared_maxval[lane_id] : -INFINITY;
+            argmax = lane_id < n_warps ? shared_argmax[lane_id] : -1;
+#pragma unroll
+            for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+                const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+                const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
+                argmax_update(maxval, argmax, val, col);
+            }
+        }
+    }
+
+    if (warp_id == 0 && lane_id == 0) {
+        part_val[row * blocks_per_row + blk] = maxval;
+        part_idx[row * blocks_per_row + blk] = argmax;
+    }
+}
+
+static __global__ void argmax_f32_stage2(
+        const float * __restrict__ part_val,
+        const int32_t * __restrict__ part_idx,
+        int32_t * __restrict__ dst,
+        const int blocks_per_row) {
+    const int64_t row = blockIdx.x;
+    const int tid     = threadIdx.x;
+
+    float maxval = tid < blocks_per_row ? part_val[row * blocks_per_row + tid] : -INFINITY;
+    int   argmax = tid < blocks_per_row ? part_idx[row * blocks_per_row + tid] : -1;
+
+#pragma unroll
+    for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+        const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+        const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
+        argmax_update(maxval, argmax, val, col);
+    }
+
+    const int n_warps = blockDim.x / WARP_SIZE;
+    const int lane_id = tid % WARP_SIZE;
+    const int warp_id = tid / WARP_SIZE;
+    if (n_warps > 1) {
+        constexpr int max_warps = 1024 / WARP_SIZE;
+        __shared__ float shared_maxval[max_warps];
+        __shared__ int   shared_argmax[max_warps];
+        if (lane_id == 0) {
+            shared_maxval[warp_id] = maxval;
+            shared_argmax[warp_id] = argmax;
+        }
+        __syncthreads();
+        if (warp_id == 0) {
+            maxval = lane_id < n_warps ? shared_maxval[lane_id] : -INFINITY;
+            argmax = lane_id < n_warps ? shared_argmax[lane_id] : -1;
+#pragma unroll
+            for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+                const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+                const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
+                argmax_update(maxval, argmax, val, col);
+            }
+        }
+    }
+
+    if (warp_id == 0 && lane_id == 0) {
+        dst[row] = argmax >= 0 ? argmax : 0;
+    }
+}
+
 void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
 
@@ -85,6 +209,20 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     int32_t     * dst_d  = (int32_t     *) dst->data;
 
     cudaStream_t stream = ctx.stream();
+
+    if (nrows <= 16 && ne00 >= 4096) {
+        const int blocks_per_row = (int) std::min<int64_t>(128, (ne00 + 2047) / 2048);
+        ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * blocks_per_row);
+        ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * blocks_per_row);
+
+        const dim3 grid1(blocks_per_row, (unsigned int) nrows, 1);
+        const dim3 block1(256, 1, 1);
+        argmax_f32_stage1<<<grid1, block1, 0, stream>>>(src0_d, part_val.get(), part_idx.get(), ne00, blocks_per_row);
+
+        const int block2_x = ((blocks_per_row + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
+        argmax_f32_stage2<<<(unsigned int) nrows, block2_x, 0, stream>>>(part_val.get(), part_idx.get(), dst_d, blocks_per_row);
+        return;
+    }
 
     const int64_t num_blocks = nrows;
     const int64_t num_threads = std::min<int64_t>(1024, (ne00 + WARP_SIZE - 1) / WARP_SIZE * WARP_SIZE);
