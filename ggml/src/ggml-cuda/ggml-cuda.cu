@@ -91,6 +91,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -1031,6 +1032,11 @@ static bool ggml_cuda_h2d_kernel_enabled() {
     return enabled;
 }
 
+static bool ggml_cuda_h2d_mapped_large_enabled() {
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_H2D_MAPPED_LARGE", 1) != 0;
+    return enabled;
+}
+
 struct ggml_cuda_h2d_desc {
     void *       dst;
     const void * src;
@@ -1076,6 +1082,84 @@ static __global__ void ggml_cuda_gate_wait(volatile unsigned * gate, const unsig
     }
 }
 
+// a captured graph starts with the gate and the input copies, so the GPU front end sets up the graph while the gate waits
+static bool ggml_cuda_graph_prologue_enabled() {
+    static const bool enabled = ggml_cuda_env_int("GGML_CUDA_GRAPH_PROLOGUE", 1) != 0;
+    return enabled;
+}
+
+static constexpr int GGML_CUDA_PROLOGUE_RING = 8;
+
+// written by the host before each launch of the graph, the launches take the entries in turn
+struct ggml_cuda_prologue_entry {
+    unsigned           expected;
+    unsigned           n;
+    unsigned           consumed;
+    unsigned           pad;
+    ggml_cuda_h2d_desc d[GGML_CUDA_H2D_BATCH];
+};
+
+struct ggml_cuda_prologue_dev {
+    unsigned           launches;
+    unsigned           n;
+    ggml_cuda_h2d_desc d[GGML_CUDA_H2D_BATCH];
+};
+
+static __global__ void ggml_cuda_prologue_gate(volatile unsigned * gate, ggml_cuda_prologue_entry * ring, ggml_cuda_prologue_dev * p, const unsigned long long timeout_ns) {
+    const unsigned launch = p->launches;
+    volatile ggml_cuda_prologue_entry * e = ring + launch % GGML_CUDA_PROLOGUE_RING;
+    const unsigned n = e->n;
+    const volatile unsigned long long * src = (const volatile unsigned long long *) e->d;
+    unsigned long long * dst = (unsigned long long *) p->d;
+    for (unsigned i = threadIdx.x; i < n*(unsigned) (sizeof(ggml_cuda_h2d_desc)/8); i += blockDim.x) {
+        dst[i] = src[i];
+    }
+    if (threadIdx.x == 0) {
+        p->n = n;
+        const unsigned seq = e->expected;
+        unsigned long long t0;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+        while ((int) (gate[0] - seq) < 0) {
+            unsigned long long t;
+            asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+            if (t - t0 > timeout_ns) {
+                gate[1] = seq;
+                break;
+            }
+            __nanosleep(256);
+        }
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        p->launches = launch + 1;
+        e->consumed = 1;
+        __threadfence_system();
+    }
+}
+
+static __global__ void ggml_cuda_prologue_copy(const ggml_cuda_prologue_dev * __restrict__ p) {
+    const unsigned n      = p->n;
+    const unsigned stride = gridDim.x*blockDim.x;
+    const unsigned t      = blockIdx.x*blockDim.x + threadIdx.x;
+    for (unsigned e = 0; e < n; ++e) {
+        const ggml_cuda_h2d_desc d = p->d[e];
+        const unsigned first = (t + stride - (e*blockDim.x) % stride) % stride;
+        if ((((uintptr_t) d.dst | (uintptr_t) d.src | d.size) & 15) == 0) {
+            uint4       * dst = (uint4       *) d.dst;
+            const uint4 * src = (const uint4 *) d.src;
+            for (uint32_t i = first; i < d.size/16; i += stride) {
+                dst[i] = src[i];
+            }
+        } else {
+            char       * dst = (char       *) d.dst;
+            const char * src = (const char *) d.src;
+            for (uint32_t i = first; i < d.size; i += stride) {
+                dst[i] = src[i];
+            }
+        }
+    }
+}
+
 struct ggml_cuda_gate_src {
     char *       slot;
     const void * src;
@@ -1101,15 +1185,47 @@ struct ggml_cuda_h2d_staging {
     unsigned *                      gate          = nullptr;
     unsigned *                      gate_dev      = nullptr;
     unsigned                        gate_seq      = 0;
+    unsigned                        gate_opened   = 0;
     bool                            gate_armed    = false;
     bool                            gate_checked  = false;
     bool                            gate_declined = false;
+    // armed, but the wait is not queued yet: the next graph with a prologue waits instead
+    bool                            gate_deferred = false;
+    cudaStream_t                    gate_stream   = nullptr;
     std::vector<ggml_cuda_gate_src> gate_srcs;
+
+    void materialize() {
+        if (!gate_deferred) {
+            return;
+        }
+        gate_deferred = false;
+        ggml_cuda_gate_wait<<<1, 1, 0, gate_stream>>>(gate_dev, gate_seq, 250ull*1000*1000);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    void barrier() {
+        materialize();
+        flush();
+    }
+
+    // hands the queued copies and the gate to the prologue of a graph launched next on the stream
+    void fill(ggml_cuda_prologue_entry * e, cudaStream_t stream) {
+        if ((n_pending > 0 && pending_stream != stream) || (gate_deferred && gate_stream != stream)) {
+            barrier();
+        }
+        e->expected = gate_deferred ? gate_seq : gate_opened;
+        e->n        = (unsigned) n_pending;
+        memcpy(e->d, pending.d, n_pending*sizeof(ggml_cuda_h2d_desc));
+        n_pending     = 0;
+        max_pending   = 0;
+        gate_deferred = false;
+    }
 
     void flush() {
         if (n_pending == 0) {
             return;
         }
+        materialize();
         const int nblocks = (int) std::min<uint32_t>((max_pending + 255)/256, 64);
         ggml_cuda_mapped_copy_batch<<<dim3(nblocks, n_pending), 256, 0, pending_stream>>>(pending);
         CUDA_CHECK(cudaGetLastError());
@@ -1154,6 +1270,16 @@ struct ggml_cuda_h2d_staging {
                 CUDA_CHECK(cudaEventCreateWithFlags(&events[i], cudaEventDisableTiming));
             }
         }
+        if (gate == nullptr) {
+            if (cudaHostAlloc((void **) &gate, 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer((void **) &gate_dev, gate, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                gate = nullptr;
+                failed = true;
+                return false;
+            }
+            memset(gate, 0, 64);
+        }
         return true;
     }
 
@@ -1161,20 +1287,14 @@ struct ggml_cuda_h2d_staging {
         if (!init(dev)) {
             return false;
         }
-        if (gate == nullptr) {
-            if (cudaHostAlloc((void **) &gate, 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
-                cudaHostGetDevicePointer((void **) &gate_dev, gate, 0) != cudaSuccess) {
-                (void) cudaGetLastError();
-                gate = nullptr;
-                return false;
-            }
-            memset(gate, 0, 64);
-        }
         GGML_ASSERT(!gate_armed && !gate_declined);
         flush();
         ++gate_seq;
-        ggml_cuda_gate_wait<<<1, 1, 0, stream>>>(gate_dev, gate_seq, 250ull*1000*1000);
-        CUDA_CHECK(cudaGetLastError());
+        gate_stream   = stream;
+        gate_deferred = true;
+        if (!ggml_cuda_graph_prologue_enabled()) {
+            materialize();
+        }
         gate_srcs.clear();
         gate_armed    = true;
         gate_checked  = false;
@@ -1189,8 +1309,10 @@ struct ggml_cuda_h2d_staging {
         gate_checked = true;
         if (!replay) {
             ((volatile unsigned *) gate)[0] = gate_seq;
+            gate_opened   = gate_seq;
             gate_armed    = false;
             gate_declined = true;
+            gate_deferred = false;
         }
     }
 
@@ -1206,11 +1328,37 @@ struct ggml_cuda_h2d_staging {
         }
         std::atomic_thread_fence(std::memory_order_seq_cst);
         ((volatile unsigned *) gate)[0] = gate_seq;
+        gate_opened = gate_seq;
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const bool fresh = ((volatile unsigned *) gate)[1] != gate_seq;
-        gate_armed = false;
+        gate_armed    = false;
+        gate_deferred = false;
         gate_srcs.clear();
         return fresh;
+    }
+
+    void queue(void * dst_dev, const void * src_dev, size_t size, cudaStream_t stream) {
+        if (n_pending == GGML_CUDA_H2D_BATCH || (n_pending > 0 && pending_stream != stream)) {
+            flush();
+        }
+        const bool v16 = (((uintptr_t) dst_dev | (uintptr_t) src_dev | size) & 15) == 0;
+        pending.d[n_pending++] = { dst_dev, src_dev, (uint32_t) size };
+        max_pending    = std::max<uint32_t>(max_pending, v16 ? (uint32_t) size/16 : (uint32_t) size);
+        pending_stream = stream;
+    }
+
+    // a copy too large to stage reads the pinned source when it runs, as a copy engine transfer would
+    bool copy_mapped(void * dst_dev, const void * src_host, size_t size, int dev, cudaStream_t stream) {
+        if (size > UINT32_MAX || !init(dev)) {
+            return false;
+        }
+        cudaPointerAttributes attr;
+        if (cudaPointerGetAttributes(&attr, src_host) != cudaSuccess || attr.type != cudaMemoryTypeHost || attr.devicePointer == nullptr) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        queue(dst_dev, attr.devicePointer, size, stream);
+        return true;
     }
 
     bool copy(void * dst_dev, const void * src_host, size_t size, int dev, cudaStream_t stream) {
@@ -1238,13 +1386,7 @@ struct ggml_cuda_h2d_staging {
             gate_srcs.push_back({ slot, src_host, size });
         }
         if (ggml_cuda_h2d_kernel_enabled()) {
-            if (n_pending == GGML_CUDA_H2D_BATCH || (n_pending > 0 && pending_stream != stream)) {
-                flush();
-            }
-            const bool v16 = (((uintptr_t) dst_dev | (uintptr_t) slot | size) & 15) == 0;
-            pending.d[n_pending++] = { dst_dev, buf_dev + (slot - buf), (uint32_t) size };
-            max_pending    = std::max<uint32_t>(max_pending, v16 ? (uint32_t) size/16 : (uint32_t) size);
-            pending_stream = stream;
+            queue(dst_dev, buf_dev + (slot - buf), size, stream);
         } else {
             CUDA_CHECK(cudaMemcpyAsync(dst_dev, slot, size, cudaMemcpyHostToDevice, stream));
         }
@@ -1268,8 +1410,8 @@ static ggml_cuda_h2d_staging * ggml_cuda_get_h2d_staging(const ggml_backend_cuda
 static void ggml_cuda_h2d_flush(const ggml_backend_cuda_context * ctx) {
     std::lock_guard<std::mutex> lock(ggml_cuda_h2d_staging_mutex);
     auto it = ggml_cuda_h2d_stagings.find(ctx);
-    if (it != ggml_cuda_h2d_stagings.end() && it->second->n_pending > 0) {
-        it->second->flush();
+    if (it != ggml_cuda_h2d_stagings.end() && (it->second->n_pending > 0 || it->second->gate_deferred)) {
+        it->second->barrier();
     }
 }
 
@@ -2645,6 +2787,10 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
         return;
     }
 
+    if (ggml_cuda_h2d_mapped_large_enabled() && ggml_cuda_h2d_staging_enabled() && ggml_cuda_h2d_kernel_enabled() && cuda_ctx->curr_stream_no == 0 &&
+            ggml_cuda_get_h2d_staging(cuda_ctx)->copy_mapped((char *) tensor->data + offset, data, size, cuda_ctx->device, cuda_ctx->stream())) {
+        return;
+    }
     ggml_cuda_h2d_flush(cuda_ctx);
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
@@ -2988,6 +3134,45 @@ static int64_t ggml_cuda_graph_n_tokens(const ggml_cgraph * cgraph) {
         }
     }
     return n_moe >= 0 ? n_moe : n_dense;
+}
+
+static bool ggml_cuda_graph_prologue_alloc(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph) {
+    if (graph->prologue_dev != nullptr) {
+        return true;
+    }
+    if (!ggml_cuda_graph_prologue_enabled() || !ggml_cuda_h2d_staging_enabled() || !ggml_cuda_h2d_kernel_enabled() ||
+            cuda_ctx->curr_stream_no != 0 || !ggml_cuda_get_h2d_staging(cuda_ctx)->init(cuda_ctx->device)) {
+        return false;
+    }
+    const size_t ring_size = GGML_CUDA_PROLOGUE_RING*sizeof(ggml_cuda_prologue_entry);
+    if (cudaHostAlloc(&graph->prologue_ring, ring_size, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer(&graph->prologue_ring_dev, graph->prologue_ring, 0) != cudaSuccess ||
+            cudaMalloc(&graph->prologue_dev, sizeof(ggml_cuda_prologue_dev)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (graph->prologue_ring != nullptr) {
+            CUDA_CHECK(cudaFreeHost(graph->prologue_ring));
+        }
+        graph->prologue_ring = nullptr;
+        graph->prologue_dev  = nullptr;
+        return false;
+    }
+    memset(graph->prologue_ring, 0, ring_size);
+    for (int i = 0; i < GGML_CUDA_PROLOGUE_RING; ++i) {
+        ((ggml_cuda_prologue_entry *) graph->prologue_ring)[i].consumed = 1;
+    }
+    CUDA_CHECK(cudaMemsetAsync(graph->prologue_dev, 0, sizeof(ggml_cuda_prologue_dev), cuda_ctx->stream()));
+    return true;
+}
+
+// the entry of the next launch, once the launch that used it before has read it
+static ggml_cuda_prologue_entry * ggml_cuda_graph_prologue_next(ggml_cuda_graph * graph) {
+    ggml_cuda_prologue_entry * e = (ggml_cuda_prologue_entry *) graph->prologue_ring + graph->prologue_launches % GGML_CUDA_PROLOGUE_RING;
+    while (((volatile unsigned *) &e->consumed)[0] == 0) {
+        std::this_thread::yield();
+    }
+    e->consumed = 0;
+    graph->prologue_launches++;
+    return e;
 }
 
 // end the capture of chunk `idx`, update or create its executable and launch it
@@ -3374,7 +3559,23 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     if (ggml_cuda_h2d_staging * staging = ggml_cuda_find_h2d_staging(cuda_ctx); staging != nullptr) {
         staging->check(use_cuda_graph && !cuda_graph_update_required);
     }
-    ggml_cuda_h2d_flush(cuda_ctx);
+
+#ifdef USE_CUDA_GRAPH
+    if (use_cuda_graph && cuda_graph_update_required) {
+        graph->prologue = ggml_cuda_graph_prologue_alloc(cuda_ctx, graph);
+    }
+    const bool prologue = use_cuda_graph && graph->prologue;
+#else
+    const bool prologue = false;
+#endif // USE_CUDA_GRAPH
+    if (!prologue || cuda_graph_update_required) {
+        ggml_cuda_h2d_flush(cuda_ctx);
+    }
+#ifdef USE_CUDA_GRAPH
+    if (prologue) {
+        ggml_cuda_get_h2d_staging(cuda_ctx)->fill(ggml_cuda_graph_prologue_next(graph), cuda_ctx->stream());
+    }
+#endif // USE_CUDA_GRAPH
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
@@ -3384,6 +3585,15 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
 
         CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
+#ifdef USE_CUDA_GRAPH
+        if (prologue) {
+            ggml_cuda_prologue_gate<<<1, 32, 0, cuda_ctx->stream()>>>(ggml_cuda_get_h2d_staging(cuda_ctx)->gate_dev,
+                (ggml_cuda_prologue_entry *) graph->prologue_ring_dev, (ggml_cuda_prologue_dev *) graph->prologue_dev, 250ull*1000*1000);
+            CUDA_CHECK(cudaGetLastError());
+            ggml_cuda_prologue_copy<<<64, 256, 0, cuda_ctx->stream()>>>((const ggml_cuda_prologue_dev *) graph->prologue_dev);
+            CUDA_CHECK(cudaGetLastError());
+        }
+#endif // USE_CUDA_GRAPH
     }
 
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);

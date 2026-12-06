@@ -45,7 +45,19 @@ struct ggml_cuda_graph {
         for (cudaGraphExec_t instance : instances) {
             CUDA_CHECK(cudaGraphExecDestroy(instance));
         }
+        if (prologue_ring != nullptr) {
+            CUDA_CHECK(cudaFreeHost(prologue_ring));
+        }
+        if (prologue_dev != nullptr) {
+            CUDA_CHECK(cudaFree(prologue_dev));
+        }
     }
+    // the first chunk starts with the gate and the input copies, the host writes them to the mapped ring before each launch
+    bool     prologue          = false;
+    void *   prologue_ring     = nullptr;
+    void *   prologue_ring_dev = nullptr;
+    void *   prologue_dev      = nullptr;
+    uint64_t prologue_launches = 0;
     // the ggml graph is captured as a series of CUDA graphs, so the GPU can run one chunk while the next is enqueued
     std::vector<ggml_cuda_graph_instance> instances;
     size_t num_nodes = 0;
