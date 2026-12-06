@@ -167,6 +167,11 @@ struct llama_context {
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 
+    // see llama_process_gated()
+    int  process_gated(const llama_batch_ext & batch_inp);
+    int  process_commit(const llama_batch_ext * batch_inp);
+    bool gate_pending() const { return gate_queued; }
+
     // compat version
     int encode(const llama_batch & batch_inp);
     int decode(const llama_batch & batch_inp);
@@ -473,6 +478,23 @@ private:
 
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
+
+    // gated decode: the graph is queued behind a device gate before its token ids are final
+    bool (*gate_arm_fn) (ggml_backend_t) = nullptr;
+    bool (*gate_open_fn)(ggml_backend_t) = nullptr;
+    ggml_backend_t           gate_backend  = nullptr;
+    bool                     gate_init     = false;
+    bool                     gate_disabled = false;
+    bool                     gate_req      = false;
+    bool                     gate_armed    = false;
+    bool                     gate_usable   = false;
+    bool                     gate_queued   = false;
+    int32_t                  gate_n_redo   = 0;
+    int32_t                  gate_n_warm   = 0; // consecutive decodes that reused the graph of the same ubatch size
+    uint32_t                 gate_n_tokens = 0;
+    llama_memory_context_ptr gate_mctx;
+    llama_ubatch             gate_ubatch   = {};
+    llm_graph_result *       gate_res      = nullptr;
 
     // training
     ggml_opt_context_t opt_ctx = nullptr;

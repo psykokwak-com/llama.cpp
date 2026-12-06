@@ -2241,7 +2241,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     const auto gparams = graph_params(res, ubatch, mctx, gtype, active_sched);
 
     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
-    if (!graph_reuse_disable && *active_res_ptr == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(active_sched)) {
+    const bool reuse = !graph_reuse_disable && *active_res_ptr == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(active_sched);
+    if (active_sched == sched.get()) {
+        gate_n_warm   = reuse && gate_n_tokens == ubatch.n_tokens ? gate_n_warm + 1 : 0;
+        gate_n_tokens = ubatch.n_tokens;
+    }
+    if (reuse) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         n_reused++;
@@ -2293,6 +2298,19 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
     g_decode_prof.mark(decode_prof::SET_INPUTS);
+
+    if (gate_req) {
+        gate_req    = false;
+        gate_armed  = gate_arm_fn(gate_backend);
+        gate_usable = gate_armed && ggml_backend_sched_get_n_splits(active_sched) == 1;
+        gate_ubatch = ubatch;
+        gate_res    = res;
+        if (gate_armed && !gate_usable) {
+            LLAMA_LOG_WARN("%s: gated decode needs a single graph split, got %d, disabling it\n", __func__,
+                    ggml_backend_sched_get_n_splits(active_sched));
+            gate_disabled = true;
+        }
+    }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, active_sched);
     g_decode_prof.mark(decode_prof::COMPUTE);
@@ -3075,6 +3093,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
+
+    if (gate_armed) {
+        gate_mctx = std::move(mctx);
+    }
 
     g_decode_prof.end(model.arch != LLM_ARCH_DFLASH ? 0 : (has_embd_row || batch_inp.n_embd > 0) ? 2 : 1, n_tokens_all);
 
@@ -5760,6 +5782,157 @@ void llama_opt_epoch(
         idata_split,
         callback_train,
         callback_eval);
+}
+
+static struct {
+    int64_t calls = 0, cold = 0, n = 0, n_ok = 0, us_tok = 0, us_inp = 0, us_open = 0;
+    void commit(bool ok, int64_t tok, int64_t inp, int64_t open) {
+        static const bool on = getenv("LLAMA_GATE_STATS") != nullptr;
+        if (!on) {
+            return;
+        }
+        n++; n_ok += ok; us_tok += tok; us_inp += inp; us_open += open;
+        if (n == 512) {
+            LLAMA_LOG_WARN("gate_stats: calls=%lld cold=%lld commits=%lld ok=%lld | set_tokens=%.1fus token_inputs=%.1fus open=%.1fus\n",
+                (long long) calls, (long long) cold, (long long) n, (long long) n_ok, us_tok / 512.0, us_inp / 512.0, us_open / 512.0);
+            calls = cold = n = n_ok = us_tok = us_inp = us_open = 0;
+        }
+    }
+} g_gate_stats;
+
+int llama_context::process_gated(const llama_batch_ext & batch_inp) {
+    GGML_ASSERT(!gate_queued);
+
+    if (!gate_init) {
+        gate_init = true;
+        for (ggml_backend_t b : backend_ptrs) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(b);
+            if (dev == nullptr || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                continue;
+            }
+            if (gate_backend != nullptr) {
+                gate_backend = nullptr;
+                break;
+            }
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            gate_arm_fn  = (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_gate_arm");
+            gate_open_fn = (bool (*)(ggml_backend_t)) ggml_backend_reg_get_proc_address(reg, "ggml_backend_gate_open");
+            gate_backend = b;
+        }
+        gate_disabled = gate_backend == nullptr || gate_arm_fn == nullptr || gate_open_fn == nullptr;
+    }
+
+    g_gate_stats.calls++;
+    // a backend graph that is not warm yet (captured and replayed) is declined by the backend, which costs the drafts
+    if (gate_n_warm < 1 || gate_n_tokens != batch_inp.tokens.size()) {
+        g_gate_stats.cold++;
+        return -100;
+    }
+
+    if (gate_disabled || !memory || cparams.embeddings || batch_inp.tokens.empty() ||
+            batch_inp.tokens.size() > cparams.n_ubatch || batch_inp.n_embd > 0) {
+        static int n_log = 0;
+        if (n_log++ < 3) {
+            LLAMA_LOG_WARN("%s: not gated: disabled = %d (backend %s), embeddings = %d, n_tokens = %zu, n_embd = %zu\n", __func__,
+                    gate_disabled, gate_backend ? ggml_backend_name(gate_backend) : "none", cparams.embeddings,
+                    batch_inp.tokens.size(), batch_inp.n_embd);
+        }
+        return -100;
+    }
+    for (const auto & t : batch_inp.tokens) {
+        if (t.has_embd || t.has_state || t.embd_row >= 0 || t.state_row >= 0 || t.seq_ids.size() != 1) {
+            return -100;
+        }
+    }
+
+    gate_req    = true;
+    gate_armed  = false;
+    gate_usable = false;
+    const int ret = decode(batch_inp);
+    gate_req = false;
+
+    if (ret != 0) {
+        if (gate_armed) {
+            gate_open_fn(gate_backend);
+            gate_armed = false;
+        }
+        gate_mctx.reset();
+        gate_res = nullptr;
+        return ret;
+    }
+
+    gate_queued = true;
+    return 0;
+}
+
+int llama_context::process_commit(const llama_batch_ext * batch_inp) {
+    GGML_ASSERT(gate_queued);
+    gate_queued = false;
+
+    bool ok = gate_usable && batch_inp != nullptr && batch_inp->tokens.size() == gate_ubatch.n_tokens &&
+        gate_ubatch.data && gate_ubatch.data->batch_idxs.size() == gate_ubatch.n_tokens;
+    for (uint32_t i = 0; ok && i < gate_ubatch.n_tokens; ++i) {
+        const auto & t = batch_inp->tokens[gate_ubatch.data->batch_idxs[i]];
+        ok = t.id != LLAMA_TOKEN_NULL && !t.has_embd && t.embd_row < 0 && t.state_row < 0 &&
+            t.pos[0] == gate_ubatch.pos[i] && t.output == (gate_ubatch.output[i] != 0) &&
+            t.seq_ids.size() == 1 && *t.seq_ids.begin() == gate_ubatch.seq_id[i][0];
+        if (ok) {
+            gate_ubatch.token[i] = t.id;
+        }
+    }
+    const int64_t t0_us = ggml_time_us();
+    ok = ok && gate_mctx->set_tokens(gate_ubatch);
+    const int64_t t1_us = ggml_time_us();
+    if (ok) {
+        gate_res->set_token_inputs(&gate_ubatch);
+    }
+    const int64_t t2_us = ggml_time_us();
+    if (gate_armed) {
+        ok = gate_open_fn(gate_backend) && ok;
+        gate_armed = false;
+    }
+    g_gate_stats.commit(ok, t1_us - t0_us, t2_us - t1_us, ggml_time_us() - t2_us);
+
+    gate_mctx.reset();
+    gate_res = nullptr;
+
+    if (ok) {
+        return 0;
+    }
+
+    if (++gate_n_redo <= 8 || (gate_n_redo & (gate_n_redo - 1)) == 0) {
+        LLAMA_LOG_WARN("%s: gated decode kept only its first token (%d so far)\n", __func__, gate_n_redo);
+    }
+
+    const llama_seq_id s0 = gate_ubatch.seq_id[0][0];
+    const llama_pos    p0 = gate_ubatch.pos[0];
+
+    if (batch_inp == nullptr) {
+        synchronize();
+        if (!memory->seq_rm(s0, p0, -1) && !memory->seq_rm(s0, p0 + 1, -1)) {
+            LLAMA_LOG_ERROR("%s: could not roll back the dropped gated decode of seq %d\n", __func__, s0);
+        }
+        return 1;
+    }
+
+    const auto & t0 = batch_inp->tokens[0];
+    GGML_ASSERT(gate_ubatch.data && gate_ubatch.data->batch_idxs[0] == 0);
+    GGML_ASSERT(t0.id == gate_ubatch.token[0] && t0.pos[0] == p0 && t0.seq_ids.size() == 1 && *t0.seq_ids.begin() == s0 &&
+            "the batch does not continue the gated decode");
+
+    return 2;
+}
+
+int32_t llama_process_gated(llama_context * ctx, llama_batch_ext * batch) {
+    return ctx->process_gated(*batch);
+}
+
+int32_t llama_process_commit(llama_context * ctx, llama_batch_ext * batch) {
+    return ctx->process_commit(batch);
+}
+
+bool llama_process_gate_pending(const llama_context * ctx) {
+    return ctx->gate_pending();
 }
 
 int32_t llama_process(llama_context * ctx, llama_process_type type, llama_batch_ext * batch) {

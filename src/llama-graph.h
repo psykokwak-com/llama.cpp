@@ -117,6 +117,9 @@ public:
 
     virtual void set_input(const llama_ubatch * ubatch) = 0;
 
+    // the input data depends on the token ids of the ubatch
+    virtual bool reads_tokens() const { return false; }
+
     // return true if the resulting input tensors using the provided graph parameters would be
     //   the same as the previous input tensors that we have currently stored in the object
     virtual bool can_reuse(const llm_graph_params & params) {
@@ -138,6 +141,7 @@ public:
     virtual ~llm_graph_input_embd() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
+    bool reads_tokens() const override { return true; }
 
     bool can_reuse(const llm_graph_params & params) override;
 
@@ -161,6 +165,7 @@ public:
     virtual ~llm_graph_input_embd_h() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
+    bool reads_tokens() const override { return true; }
 
     bool can_reuse(const llm_graph_params & params) override;
 
@@ -1046,6 +1051,7 @@ public:
     void reset();
 
     void set_inputs(const llama_ubatch * ubatch);
+    void set_token_inputs(const llama_ubatch * ubatch);
     void set_outputs(const llm_graph_params & params);
 
     // try to update the existing graph result using the new graph parameters in order to reuse it

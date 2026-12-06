@@ -22,6 +22,20 @@
 #include <random>
 #include <cinttypes>
 
+static std::function<void()> g_spec_on_launched;
+
+void common_speculative_set_on_launched(std::function<void()> cb) {
+    g_spec_on_launched = std::move(cb);
+}
+
+static void common_speculative_run_on_launched() {
+    if (g_spec_on_launched) {
+        auto cb = std::move(g_spec_on_launched);
+        g_spec_on_launched = nullptr;
+        cb();
+    }
+}
+
 #define SPC_DBG(fmt, ...) LOG_DBG("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SPC_TRC(fmt, ...) LOG_TRC("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
 #define SPC_INF(fmt, ...) LOG_INF("spec %12.*s: " fmt, 12, __func__, __VA_ARGS__)
@@ -1734,8 +1748,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 continue;
             }
 
-            common_sampler_reset(smpls[seq_id].get());
-
             const int32_t n = (int32_t) dp.pos0;
 
             const int32_t n_draft = params.n_max;
@@ -1758,6 +1770,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             return;
         }
         common_spec_prof_mark(COMMON_SPEC_PROF_DRAFT_LAUNCHED);
+        common_speculative_run_on_launched();
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
@@ -3642,6 +3655,10 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 }
 
 void common_speculative_draft(common_speculative * spec) {
+    struct clear_on_launched {
+        ~clear_on_launched() { g_spec_on_launched = nullptr; }
+    } clear_cb;
+
     if (spec == nullptr) {
         return;
     }

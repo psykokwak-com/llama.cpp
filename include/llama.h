@@ -1123,6 +1123,23 @@ extern "C" {
                              enum llama_process_type   type,
                               struct llama_batch_ext * batch);
 
+    // Decode a single-ubatch token batch whose token ids are placeholders: the work is queued on the device
+    // behind a gate, and nothing may use the context until llama_process_commit()
+    // Returns 0 when queued, -100 when gating is unavailable (nothing was done), otherwise as llama_decode()
+    LLAMA_API int32_t llama_process_gated(
+                                struct llama_context * ctx,
+                              struct llama_batch_ext * batch);
+
+    // Release the gated decode with the final batch, which must match it in everything but the token ids
+    // Returns 0 when the queued decode used the batch, 2 when only the output of its first token is valid
+    // (the batch must start with the gated first token; the caller rejects the rest, removing their positions)
+    // A NULL batch drops it and returns 1
+    LLAMA_API int32_t llama_process_commit(
+                                struct llama_context * ctx,
+                              struct llama_batch_ext * batch);
+
+    LLAMA_API bool llama_process_gate_pending(const struct llama_context * ctx);
+
     // Set the number of threads used for decoding
     // n_threads is the number of threads used for generation (single token)
     // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)

@@ -1193,7 +1193,65 @@ private:
 
     common_speculative_ptr spec;
 
+    // the target batch queued behind a device gate while the drafter runs, see early_launch()
+    common_batch gate_batch;
+    int32_t      gate_first_only_slot = -1;
+
     bool add_bos_token = true;
+
+    server_slot * early_launch_slot(const std::vector<server_slot *> & generating, const std::vector<server_slot *> & drafting) {
+        static const bool enabled = [] {
+            const char * env = getenv("LLAMA_SPEC_EARLY");
+            return env != nullptr && atoi(env) != 0;
+        }();
+        static const bool stats = getenv("LLAMA_GATE_STATS") != nullptr;
+        static int n_cyc = 0, n_skip = 0;
+        if (stats && ++n_cyc == 512) {
+            SRV_WRN("early launch: %d of 512 drafting rounds skipped\n", n_skip);
+            n_cyc = n_skip = 0;
+        }
+        if (!enabled || generating.size() != 1 || drafting.size() != 1 || generating[0] != drafting[0] ||
+                ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
+            n_skip++;
+            return nullptr;
+        }
+        int n_busy = 0;
+        for (const auto & s : slots) {
+            n_busy += s.is_processing();
+        }
+        server_slot & slot = *drafting[0];
+        const int n_draft = std::min(common_speculative_get_draft_params(spec.get(), slot.id).n_max, params_base.speculative.draft.n_max);
+        if (n_busy != 1 || !slot.inp_embd.empty() || slot.sampled == LLAMA_TOKEN_NULL || n_draft <= 0 ||
+                (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && (uint32_t) n_draft > llama_n_rs_seq(ctx_tgt))) {
+            n_skip++;
+            static int n_log = 0;
+            if (n_log++ < 3) {
+                SLT_WRN(slot, "early launch skipped: n_busy = %d, inp_embd = %zu, sampled = %d, n_draft = %d, seq_rm = %d, n_rs_seq = %u\n",
+                        n_busy, slot.inp_embd.size(), slot.sampled, n_draft, (int) ctx_tgt_seq_rm_type, llama_n_rs_seq(ctx_tgt));
+            }
+            return nullptr;
+        }
+        return &slot;
+    }
+
+    // queue the target decode of the sampled token and n_max placeholder draft tokens behind a device gate,
+    // decode() releases it with the real draft, so the target starts as soon as the draft is known
+    void early_launch(server_slot & slot) {
+        if (!gate_batch.batch) {
+            gate_batch = common_batch(ctx_tgt);
+        }
+        const int n_draft = std::min(common_speculative_get_draft_params(spec.get(), slot.id).n_max, params_base.speculative.draft.n_max);
+        llama_pos pos = slot.prompt.tokens.pos_next();
+        gate_batch.clear();
+        for (int i = 0; i <= n_draft; ++i) {
+            gate_batch.add(slot.sampled, pos++, slot.id, true);
+        }
+        const int ret = llama_process_gated(ctx_tgt, gate_batch.get());
+        static int n_log = 0;
+        if (ret != 0 && n_log++ < 3) {
+            SLT_WRN(slot, "gated target decode not queued, ret = %d\n", ret);
+        }
+    }
 
     int32_t n_ctx; // total context for all clients / slots
 
@@ -3838,6 +3896,9 @@ private:
     }
 
     void update_slots() {
+        if (ctx_tgt && llama_process_gate_pending(ctx_tgt)) {
+            llama_process_commit(ctx_tgt, nullptr);
+        }
 #ifdef DEBUG_TIMINGS
         static int64_t t_prev = 0;
         int64_t t_start = ggml_time_us();
@@ -4232,6 +4293,9 @@ private:
 
         // generate the actual drafts (if any)
         if (!drafting.empty()) {
+            if (server_slot * gate_slot = early_launch_slot(generating, drafting)) {
+                common_speculative_set_on_launched([this, gate_slot]() { early_launch(*gate_slot); });
+            }
             common_spec_prof_mark(COMMON_SPEC_PROF_DRAFT_BEGIN);
             queue_tasks.yield_to_queue([&]() {
                 common_speculative_draft(spec.get());
@@ -5107,7 +5171,13 @@ private:
         bool spec_ok  = true;
         queue_tasks.yield_to_queue([&]() {
             common_spec_prof_mark(COMMON_SPEC_PROF_TGT_BEGIN);
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            ret = llama_process_gate_pending(ctx_tgt) ? llama_process_commit(ctx_tgt, batch.view.get()) : 1;
+            if (ret == 2) {
+                gate_first_only_slot = batch.tokens[off].id_slot;
+                ret = 0;
+            } else if (ret == 1) {
+                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+            }
             common_spec_prof_mark(COMMON_SPEC_PROF_TGT_LAUNCHED);
             // When DFlash reads target features from the device buffer, queue embd-inject onto
             // ctx_dft's stream BEFORE blocking on ctx_tgt so the GPU runs embd-inject immediately
@@ -5388,7 +5458,10 @@ private:
                 const bool use_rejection = slot.use_spec_rejection() && !slot.spec_draft_q.empty();
 
                 std::vector<llama_token> accepted;
-                if (!synth_probs.empty()) {
+                if (gate_first_only_slot == slot.id) {
+                    gate_first_only_slot = -1;
+                    accepted = common_sampler_sample_and_accept_n(slot.smpl.get(), slot.ctx_tgt, std::vector<int>{ spec_i_batch[0] }, llama_tokens{});
+                } else if (!synth_probs.empty()) {
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,

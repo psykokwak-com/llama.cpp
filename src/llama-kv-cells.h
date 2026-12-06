@@ -410,6 +410,15 @@ public:
         return ext[(--it)->second].tok;
     }
 
+    void seq_pos_tok_set(llama_seq_id seq_id, llama_pos p, llama_token tok) {
+        const auto & sp = seq_pos[seq_id];
+
+        auto it = sp.lower_bound({ p, 0 });
+        if (it != sp.end() && it->first == p) {
+            ext[it->second].tok = tok;
+        }
+    }
+
     // note: call only if the cell is not empty and the seq_id is not in the cell
     void seq_add(uint32_t i, llama_seq_id seq_id) {
         assert(i < pos.size());

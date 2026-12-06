@@ -281,6 +281,10 @@ const llama_kv_cache_context * llama_memory_hybrid_context::get_attn() const {
     return static_cast<const llama_kv_cache_context *>(ctx_attn.get());
 }
 
+bool llama_memory_hybrid_context::set_tokens(const llama_ubatch & ubatch) const {
+    return ctx_attn->set_tokens(ubatch);
+}
+
 const llama_memory_recurrent_context * llama_memory_hybrid_context::get_recr() const {
     return static_cast<const llama_memory_recurrent_context *>(ctx_recr.get());
 }

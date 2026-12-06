@@ -128,6 +128,8 @@ public:
     const llama_kv_cache_context * get_attn() const;
     const llama_memory_recurrent_context * get_recr() const;
 
+    bool set_tokens(const llama_ubatch & ubatch) const override;
+
 private:
     // the index of the next ubatch to process
     size_t i_next = 0;

@@ -95,6 +95,9 @@ struct llama_memory_context_i {
 
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
+
+    // overwrite the token ids stored for the tokens of an applied ubatch, return false if unsupported
+    virtual bool set_tokens(const llama_ubatch & ubatch) const { (void) ubatch; return false; }
 };
 
 using llama_memory_context_ptr = std::unique_ptr<llama_memory_context_i>;
