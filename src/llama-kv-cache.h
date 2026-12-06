@@ -5,6 +5,7 @@
 #include "llama-kv-cells.h"
 #include "llama-memory.h"
 
+#include <algorithm>
 #include <unordered_map>
 #include <vector>
 
@@ -16,6 +17,16 @@ struct llama_context;
 //
 // llama_kv_cache
 //
+
+// pads n with a step of max(n_min, bit_floor(n) / 8): a growing cache changes the graph shape 8 times per doubling
+// instead of every n_min cells, and each change costs a graph rebuild plus a CUDA graph capture
+inline uint32_t llama_kv_pad(uint32_t n, uint32_t n_min) {
+    uint32_t step = n_min;
+    while ((uint64_t) step * 16 <= n) {
+        step *= 2;
+    }
+    return std::max(n_min, GGML_PAD(n, step));
+}
 
 class llama_kv_cache : public llama_memory_i {
 public:
