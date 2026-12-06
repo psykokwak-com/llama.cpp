@@ -110,6 +110,23 @@ static constexpr __host__ __device__ bool mmq_few_ksplit(const bool has_ids, con
     return !has_ids || nunits >= 2*MMQ_FEW_NWARPS;
 }
 
+// A warp iterates over its units with a stride, the ring needs no more stages than the iterations of the first warp.
+// Short rows then take less shared memory and more blocks fit into an SM.
+static constexpr __host__ __device__ int mmq_few_nstages_used(const ggml_type type, const int ncg, const int nmt, const bool fp4,
+        const bool has_ids, const int nunits) {
+    const int iu_step = (mmq_few_ksplit(has_ids, nunits) ? MMQ_FEW_NWARPS : 1)*mmq_few_nunits_stage(type, ncg, nmt, fp4);
+    const int niter   = (nunits + iu_step - 1)/iu_step;
+    return niter < mmq_few_nstages(type) ? (niter > 0 ? niter : 1) : mmq_few_nstages(type);
+}
+
+static constexpr __host__ __device__ int mmq_few_nbytes_shared_used(const ggml_type type, const int ncg, const int nmt, const bool fp4,
+        const bool has_ids, const int nunits) {
+    const int nbytes_ring = MMQ_FEW_NWARPS*mmq_few_nstages_used(type, ncg, nmt, fp4, has_ids, nunits)*nmt*MMQ_FEW_NROWS*
+        mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4));
+    const int nbytes_sum  = (MMQ_FEW_NWARPS - 1)*nmt*ncg*4*32*int(sizeof(float));
+    return nbytes_ring > nbytes_sum ? nbytes_ring : nbytes_sum;
+}
+
 #if defined(CP_ASYNC_AVAILABLE)
 
 // The src1 fragments of a lane for one unit of 256 values, see quantize.cuh.
@@ -764,7 +781,7 @@ static __global__ void mul_mat_q_few(
     static_assert(unit_size > 0, "unsupported type");
 
     extern __shared__ char data_mmq_few[];
-    char * ring = data_mmq_few + threadIdx.y*nstages*nbytes_stage;
+    char * ring = data_mmq_few + threadIdx.y*mmq_few_nstages_used(type, ncg, nmt, fp4, has_ids, nunits)*nbytes_stage;
 
     const bool ksplit   = mmq_few_ksplit(has_ids, nunits);
     const int  row0_blk = blockIdx.x*(ksplit ? nrows : nwarps*nrows);
@@ -1349,7 +1366,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     const int  nrows_blk = (mmq_few_ksplit(has_ids, nunits) ? 1 : MMQ_FEW_NWARPS)*nmt*MMQ_FEW_NROWS;
     const dim3 block_nums((ne01 + nrows_blk - 1) / nrows_blk, has_ids ? npairs_max : ne12, ne13);
     const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
-    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
+    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, mmq_few_nbytes_shared_used(type, ncg, nmt, fp4, has_ids, nunits), stream);
     const size_t ts_dst = ggml_type_size(dst->type);
     ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params,
         (const char *) src0->data, src1_q, y_scale, x_scale, dst->data,
