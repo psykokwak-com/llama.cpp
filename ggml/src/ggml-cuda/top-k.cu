@@ -147,17 +147,58 @@ static __global__ void top_k_radix_select(
         top_k_radix_state * __restrict__ states,
         int blocks_per_row,
         int shift) {
-    constexpr int NBINS = 1 << RADIX_BITS;
+    constexpr int NBINS     = 1 << RADIX_BITS;
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps    = BLOCK_SIZE / warp_size;
 
     const int row = blockIdx.x;
     const int tid = threadIdx.x;
-    __shared__ int histogram[NBINS];
 
     int count = 0;
     for (int row_block = 0; row_block < blocks_per_row; ++row_block) {
         const size_t offset = ((size_t) row * blocks_per_row + row_block) * NBINS;
         count += block_histograms[offset + tid];
     }
+
+    if constexpr (BLOCK_SIZE == NBINS && warp_size == 32) {
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        // Inclusive reverse prefix sum within warp (sum of lanes [lane .. 31]).
+        int val = count;
+#pragma unroll
+        for (int offset = 1; offset < 32; offset <<= 1) {
+            const int other = __shfl_down_sync(0xffffffff, val, offset);
+            if (lane + offset < 32) {
+                val += other;
+            }
+        }
+        __shared__ int warp_totals[nwarps];
+        if (lane == 0) {
+            warp_totals[warp] = val;
+        }
+        __syncthreads();
+
+        int hi = 0;
+#pragma unroll
+        for (int ow = 0; ow < nwarps; ++ow) {
+            if (ow > warp) {
+                hi += warp_totals[ow];
+            }
+        }
+        const int suffix_incl = val + hi;
+        const int suffix_excl = suffix_incl - count;
+
+        top_k_radix_state state = states[row];
+        if (suffix_excl < state.rank && (suffix_incl >= state.rank || tid == 0)) {
+            state.rank       -= suffix_excl;
+            state.prefix     |= (uint32_t) tid << shift;
+            state.prefix_mask |= (uint32_t) (NBINS - 1) << shift;
+            states[row]       = state;
+        }
+        return;
+    }
+
+    __shared__ int histogram[NBINS];
     histogram[tid] = count;
     __syncthreads();
 
@@ -172,6 +213,189 @@ static __global__ void top_k_radix_select(
         states[row] = state;
     }
 }
+
+static __global__ void top_k_iota_kernel(int * __restrict__ dst, int ncols, int64_t nrows) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = (int64_t) ncols * nrows;
+    if (idx < total) {
+        dst[idx] = (int) (idx % ncols);
+    }
+}
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+// Pack (ordered float key, ~col) into uint64_t so higher key wins, lowest col wins ties,
+// and 0ULL is strictly smaller than every valid entry (since ~uint32_t(col) >= 0x80000000u).
+static __device__ __forceinline__ uint64_t top_k_pack(float v, int col) {
+    return ((uint64_t) top_k_float_to_ordered(v) << 32) | (uint32_t) (~col);
+}
+
+// Merge 32 candidate packed values across a warp into the warp's descending-sorted
+// top-32 register state (lane 0 = best, lane k-1 = k-th best).
+static __device__ __forceinline__ void warp_topk_merge(uint64_t & my_val, uint64_t cand, int k, int lane) {
+    const uint64_t kth = __shfl_sync(0xffffffff, my_val, k - 1);
+    const bool better  = cand > kth;
+    if (!__any_sync(0xffffffff, better)) {
+        return;
+    }
+    if (!better) {
+        cand = 0ULL;
+    }
+    // Bitonic sort candidates ASCENDING (lane 0 = worst, lane 31 = best).
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir = ((lane & size) == 0);
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const uint64_t other       = __shfl_xor_sync(0xffffffff, cand, stride);
+            const bool     want_better = ((lane & stride) != 0) == dir;
+            if ((other > cand) == want_better) {
+                cand = other;
+            }
+        }
+    }
+    if (cand > my_val) {
+        my_val = cand;
+    }
+    // 5-step bitonic merge back into DESCENDING order (lane 0 = best).
+#pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const uint64_t other       = __shfl_xor_sync(0xffffffff, my_val, stride);
+        const bool     want_better = (lane & stride) == 0;
+        if ((other > my_val) == want_better) {
+            my_val = other;
+        }
+    }
+}
+
+template <int NWARPS>
+static __global__ void top_k_small_stage1(
+        const float * __restrict__ src,
+        uint64_t * __restrict__ tmp_packed,
+        int ncols, int k, int blocks_per_row) {
+    constexpr int BLOCK_SIZE = NWARPS * 32;
+    const int row       = blockIdx.y;
+    const int row_block = blockIdx.x;
+    const int tid       = threadIdx.x;
+    const int lane      = tid & 31;
+    const int warp      = tid >> 5;
+
+    const float * row_src = src + (size_t) row * ncols;
+    // Align chunk boundaries to 4 floats for vectorized float4 loads.
+    const int64_t cols_per_blk = (((int64_t) ncols + blocks_per_row - 1) / blocks_per_row + 3) & ~3LL;
+    const int64_t col_begin    = (int64_t) row_block * cols_per_blk;
+    const int64_t col_end      = min(col_begin + cols_per_blk, (int64_t) ncols);
+
+    uint64_t my_val = 0ULL;
+
+    const bool aligned4 = (((uintptr_t) row_src) & 15u) == 0;
+    const int64_t vec_end = aligned4 ? (col_begin + ((col_end - col_begin) & ~3LL)) : col_begin;
+    for (int64_t base = col_begin + warp * 128; base < vec_end; base += BLOCK_SIZE * 4) {
+        const int64_t c0 = base + lane * 4;
+        if (base + 127 < vec_end) {
+            const float4 v4 = *(const float4 *) (row_src + c0);
+            warp_topk_merge(my_val, top_k_pack(v4.x, (int) (c0 + 0)), k, lane);
+            warp_topk_merge(my_val, top_k_pack(v4.y, (int) (c0 + 1)), k, lane);
+            warp_topk_merge(my_val, top_k_pack(v4.z, (int) (c0 + 2)), k, lane);
+            warp_topk_merge(my_val, top_k_pack(v4.w, (int) (c0 + 3)), k, lane);
+        } else {
+            float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            const bool valid = (c0 + 3 < vec_end);
+            if (valid) {
+                v4 = *(const float4 *) (row_src + c0);
+            }
+            warp_topk_merge(my_val, valid ? top_k_pack(v4.x, (int) (c0 + 0)) : 0ULL, k, lane);
+            warp_topk_merge(my_val, valid ? top_k_pack(v4.y, (int) (c0 + 1)) : 0ULL, k, lane);
+            warp_topk_merge(my_val, valid ? top_k_pack(v4.z, (int) (c0 + 2)) : 0ULL, k, lane);
+            warp_topk_merge(my_val, valid ? top_k_pack(v4.w, (int) (c0 + 3)) : 0ULL, k, lane);
+        }
+    }
+    for (int64_t base = vec_end + warp * 32; base < col_end; base += BLOCK_SIZE) {
+        const int64_t col = base + lane;
+        const uint64_t p  = col < col_end ? top_k_pack(row_src[col], (int) col) : 0ULL;
+        warp_topk_merge(my_val, p, k, lane);
+    }
+
+    __shared__ uint64_t s_val[NWARPS][32];
+    if (lane < k) {
+        s_val[warp][lane] = my_val;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        if (lane >= k) {
+            my_val = 0ULL;
+        }
+#pragma unroll
+        for (int w = 1; w < NWARPS; ++w) {
+            const uint64_t cand = lane < k ? s_val[w][lane] : 0ULL;
+            warp_topk_merge(my_val, cand, k, lane);
+        }
+        if (lane < k) {
+            const size_t out_off = ((size_t) row * blocks_per_row + row_block) * k + lane;
+            tmp_packed[out_off] = my_val;
+        }
+    }
+}
+
+template <int NWARPS>
+static __global__ void top_k_small_stage2(
+        const uint64_t * __restrict__ tmp_packed,
+        int * __restrict__ dst,
+        int n_cand, int k) {
+    constexpr int BLOCK_SIZE = NWARPS * 32;
+    const int row  = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    const uint64_t * r_packed = tmp_packed + (size_t) row * n_cand;
+    uint64_t my_val = 0ULL;
+
+    for (int base = warp * 32; base < n_cand; base += BLOCK_SIZE) {
+        const int pos = base + lane;
+        const uint64_t cand = pos < n_cand ? r_packed[pos] : 0ULL;
+        warp_topk_merge(my_val, cand, k, lane);
+    }
+
+    __shared__ uint64_t s_val[NWARPS][32];
+    if (lane < k) {
+        s_val[warp][lane] = my_val;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        if (lane >= k) {
+            my_val = 0ULL;
+        }
+#pragma unroll
+        for (int w = 1; w < NWARPS; ++w) {
+            const uint64_t cand = lane < k ? s_val[w][lane] : 0ULL;
+            warp_topk_merge(my_val, cand, k, lane);
+        }
+        if (lane < k) {
+            dst[(size_t) row * k + lane] = (int) (~(uint32_t) my_val);
+        }
+    }
+}
+
+static void top_k_small_warp_cuda(
+        ggml_cuda_pool & pool,
+        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    constexpr int NWARPS = 8;
+    // 32 blocks per row keeps stage2 compact (32*k <= 1024 candidates = <=4 iters) while giving
+    // 32..160 blocks across rows and long per-warp runs in stage1 for >95% fast-reject rate.
+    const int blocks_per_row = (int) std::max<int64_t>(1, std::min<int64_t>((ncols + 4095) / 4096, 32));
+    const int n_cand = blocks_per_row * k;
+
+    ggml_cuda_pool_alloc<uint64_t> tmp_packed(pool, (size_t) nrows * n_cand);
+
+    const dim3 grid1(blocks_per_row, (unsigned int) nrows, 1);
+    top_k_small_stage1<NWARPS><<<grid1, NWARPS * 32, 0, stream>>>(
+        src, tmp_packed.get(), ncols, k, blocks_per_row);
+    top_k_small_stage2<NWARPS><<<(unsigned int) nrows, NWARPS * 32, 0, stream>>>(
+        tmp_packed.get(), dst, n_cand, k);
+}
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
 template<int BLOCK_SIZE, int RADIX_BITS>
 static __global__ void top_k_radix_gather(
@@ -336,6 +560,23 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_pool & pool  = ctx.pool();
 
     const int device = ggml_cuda_get_device();
+
+    // TOP_K output order within each row is unspecified: when selecting all columns, iota is exact.
+    if (k >= ncols) {
+        const int64_t total = ncols * nrows;
+        const int block = 256;
+        const int grid  = (int) ((total + block - 1) / block);
+        top_k_iota_kernel<<<grid, block, 0, stream>>>(dst_d, (int) ncols, nrows);
+        return;
+    }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    // Fast 2-kernel warp top-k for small k on large rows (e.g. vocab sampling top-20 on 248k logits).
+    if (k <= 32 && ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_ARGSORT && nrows <= 16) {
+        top_k_small_warp_cuda(pool, src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
+        return;
+    }
+#endif
 
 #ifdef CUB_TOP_K_AVAILABLE
     // a single row always uses DeviceTopK if available
