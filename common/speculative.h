@@ -126,3 +126,21 @@ private:
 using common_speculative_init_result_ptr = std::unique_ptr<common_speculative_init_result>;
 
 common_speculative_init_result_ptr common_speculative_init_from_params(common_params & params, llama_model * model_tgt, llama_context * ctx_tgt);
+
+enum common_spec_prof_phase {
+    COMMON_SPEC_PROF_DRAFT_BEGIN,
+    COMMON_SPEC_PROF_DRAFT_LAUNCHED,
+    COMMON_SPEC_PROF_DRAFT_SYNCED,
+    COMMON_SPEC_PROF_DRAFT_END,
+    COMMON_SPEC_PROF_TGT_BEGIN,
+    COMMON_SPEC_PROF_TGT_LAUNCHED,
+    COMMON_SPEC_PROF_INJECT_QUEUED,
+    COMMON_SPEC_PROF_TGT_SYNCED,
+    COMMON_SPEC_PROF_YIELD_RET,
+    COMMON_SPEC_PROF_SAMPLED,
+    COMMON_SPEC_PROF_ACCEPT_END,
+    COMMON_SPEC_PROF_COUNT,
+};
+
+// LLAMA_SPEC_PROF=1: attributes the time since the previous mark to `phase`, logs per-cycle averages every 256 cycles
+void common_spec_prof_mark(enum common_spec_prof_phase phase);

@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -1756,6 +1757,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             LOG_WRN("%s: llama_process returned %d\n", __func__, ret);
             return;
         }
+        common_spec_prof_mark(COMMON_SPEC_PROF_DRAFT_LAUNCHED);
 
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             if (i_block_beg[seq_id] < 0) {
@@ -1770,6 +1772,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const float * lattice = llama_get_embeddings_nextn(ctx_dft);
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
+            common_spec_prof_mark(COMMON_SPEC_PROF_DRAFT_SYNCED);
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
             const bool sample = params.probabilistic && dp.result_q;
@@ -3833,4 +3836,77 @@ void common_speculative_print_stats(const common_speculative * spec) {
                 str_stats.c_str(),
                 str_perf.c_str());
     }
+}
+
+void common_spec_prof_mark(enum common_spec_prof_phase phase) {
+    static const bool enabled = getenv("LLAMA_SPEC_PROF") != nullptr;
+    if (!enabled) {
+        return;
+    }
+
+    static const char * const names[COMMON_SPEC_PROF_COUNT] = {
+        "idle:accept_end>draft_begin", "idle:draft_prep", "busy:draft_gpu", "idle:draft_walk",
+        "idle:draft_end>tgt_begin", "idle:tgt_prep", "busy:inject_queue", "busy:tgt_gpu",
+        "idle:yield_ret", "idle:sample", "idle:accept",
+    };
+    static int64_t t_last = 0;
+    static int64_t cur[COMMON_SPEC_PROF_COUNT] = {};
+    static int64_t sum[COMMON_SPEC_PROF_COUNT] = {};
+    static int64_t n_cycles = 0;
+    static int64_t n_stalls = 0;
+    static int64_t stall_ns = 0;
+
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (t_last != 0) {
+        cur[phase] += now - t_last;
+    }
+    t_last = now;
+
+    if (phase != COMMON_SPEC_PROF_ACCEPT_END) {
+        return;
+    }
+
+    int64_t total = 0;
+    for (int i = 0; i < COMMON_SPEC_PROF_COUNT; ++i) {
+        total += cur[i];
+    }
+    if (total > 20000000) {
+        n_stalls++;
+        stall_ns += total;
+        std::string line;
+        for (int i = 0; i < COMMON_SPEC_PROF_COUNT; ++i) {
+            line += string_format(" %s=%.0f", names[i], cur[i] / 1e3);
+        }
+        LOG_INF("spec_stall: total=%.1fms |%s\n", total / 1e6, line.c_str());
+    } else {
+        n_cycles++;
+        for (int i = 0; i < COMMON_SPEC_PROF_COUNT; ++i) {
+            sum[i] += cur[i];
+        }
+    }
+    std::fill(cur, cur + COMMON_SPEC_PROF_COUNT, 0);
+
+    if (n_cycles < 256) {
+        return;
+    }
+
+    int64_t idle = 0;
+    int64_t all  = 0;
+    std::string line;
+    for (int i = 0; i < COMMON_SPEC_PROF_COUNT; ++i) {
+        all += sum[i];
+        if (strncmp(names[i], "idle", 4) == 0) {
+            idle += sum[i];
+        }
+        line += string_format(" %s=%.0f", names[i], sum[i] / 1e3 / n_cycles);
+    }
+    LOG_INF("spec_prof: cyc=%.0fus host_serial=%.0fus (%.1f%%) stalls=%d/%.1fms |%s\n",
+            all / 1e3 / n_cycles, idle / 1e3 / n_cycles, 100.0 * idle / all,
+            (int) n_stalls, stall_ns / 1e6, line.c_str());
+
+    std::fill(sum, sum + COMMON_SPEC_PROF_COUNT, 0);
+    n_cycles = 0;
+    n_stalls = 0;
+    stall_ns = 0;
 }

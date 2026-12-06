@@ -15,6 +15,7 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
@@ -2126,12 +2127,96 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+namespace {
+
+struct decode_prof {
+    enum phase { BALLOC, MEM_UPDATE, MEM_INIT, PRE_LOOP, APPLY, GRAPH, SET_INPUTS, COMPUTE, POST, COUNT };
+
+    static constexpr const char * names[COUNT] = {
+        "balloc", "mem_update", "mem_init", "pre_loop", "apply", "graph", "set_inputs", "compute", "post",
+    };
+
+    const bool enabled = getenv("LLAMA_SPEC_PROF") != nullptr;
+    bool    active = false;
+    int64_t t_last = 0;
+    int64_t cur[COUNT] = {};
+    int64_t sum[3][COUNT] = {};
+    int64_t n[3] = {};
+
+    static int64_t now() {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
+
+    void begin() {
+        if (!enabled) {
+            return;
+        }
+        active = true;
+        t_last = now();
+        std::fill(cur, cur + COUNT, 0);
+    }
+
+    void mark(phase ph) {
+        if (!active) {
+            return;
+        }
+        const int64_t t = now();
+        cur[ph] += t - t_last;
+        t_last = t;
+    }
+
+    void end(int kind, uint32_t n_tokens) {
+        if (!active) {
+            return;
+        }
+        mark(POST);
+        active = false;
+        if (n_tokens > 16) {
+            return;
+        }
+        static const char * const kinds[3] = { "tgt", "dft_draft", "dft_inject" };
+        int64_t total = 0;
+        for (int i = 0; i < COUNT; ++i) {
+            total += cur[i];
+        }
+        if (total > 5000000) {
+            std::string line;
+            for (int i = 0; i < COUNT; ++i) {
+                line += format(" %s=%.0f", names[i], cur[i] / 1e3);
+            }
+            fprintf(stderr, "decode_stall: %s total=%.1fms |%s\n", kinds[kind], total / 1e6, line.c_str());
+            return;
+        }
+        for (int i = 0; i < COUNT; ++i) {
+            sum[kind][i] += cur[i];
+        }
+        if (++n[kind] < 512) {
+            return;
+        }
+        std::string line;
+        int64_t all = 0;
+        for (int i = 0; i < COUNT; ++i) {
+            all += sum[kind][i];
+            line += format(" %s=%.0f", names[i], sum[kind][i] / 1e3 / n[kind]);
+        }
+        fprintf(stderr, "decode_prof: %s host=%.0fus |%s\n", kinds[kind], all / 1e3 / n[kind], line.c_str());
+        std::fill(sum[kind], sum[kind] + COUNT, 0);
+        n[kind] = 0;
+    }
+};
+
+decode_prof g_decode_prof;
+
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+    g_decode_prof.mark(decode_prof::APPLY);
 
     auto * res = get_gf_res_prev(ubatch);
     auto * gf  = res->get_gf();
@@ -2196,6 +2281,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         *active_res_ptr = res;
     }
+    g_decode_prof.mark(decode_prof::GRAPH);
 
     // set the input data for the input tensors
     {
@@ -2206,8 +2292,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
+    g_decode_prof.mark(decode_prof::SET_INPUTS);
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1, active_sched);
+    g_decode_prof.mark(decode_prof::COMPUTE);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -2552,10 +2640,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
     }
 
+    g_decode_prof.begin();
     if (!balloc->init(batch_inp, vocab, output_all)) {
         LLAMA_LOG_ERROR("%s: failed to initialize batch\n", __func__);
         return -1;
     }
+    g_decode_prof.mark(decode_prof::BALLOC);
 
     const uint32_t n_tokens_all  = balloc->get_n_tokens();
     const uint32_t n_outputs_all = balloc->get_n_outputs();
@@ -2616,6 +2706,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // handle any pending shifts/copies
     memory_update(false);
+    g_decode_prof.mark(decode_prof::MEM_UPDATE);
 
     llama_memory_context_ptr mctx;
 
@@ -2661,6 +2752,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         break;
     }
+    g_decode_prof.mark(decode_prof::MEM_INIT);
 
     // reserve output buffer
     if (output_reserve(n_outputs_all) < n_outputs_all) {
@@ -2714,6 +2806,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
     }
+    g_decode_prof.mark(decode_prof::PRE_LOOP);
 
     do {
         const auto & ubatch = mctx->get_ubatch();
@@ -2982,6 +3075,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     // wait for the computation to finish (automatically done when obtaining the model output)
     //synchronize();
+
+    g_decode_prof.end(model.arch != LLM_ARCH_DFLASH ? 0 : (has_embd_row || batch_inp.n_embd > 0) ? 2 : 1, n_tokens_all);
 
     return 0;
 }

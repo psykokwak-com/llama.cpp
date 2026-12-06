@@ -17,6 +17,7 @@
 #include "llama-memory-hybrid-iswa.h"
 #include "llama-memory-recurrent.h"
 
+#include <typeinfo>
 #include <cassert>
 #include <cmath>
 #include <algorithm>
@@ -1710,7 +1711,14 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
 }
 
 bool llm_graph_result::can_reuse(const llm_graph_params & params) {
+    static const bool prof = getenv("LLAMA_SPEC_PROF") != nullptr;
     if (!this->params.allow_reuse(params)) {
+        if (prof && params.ubatch.n_tokens <= 16) {
+            fprintf(stderr, "reuse_fail: params n_tokens %u->%u n_outputs %d->%d embd %d->%d row %d->%d\n",
+                    this->params.ubatch.n_tokens, params.ubatch.n_tokens, (int) this->params.n_outputs, (int) params.n_outputs,
+                    this->params.ubatch.embd != nullptr, params.ubatch.embd != nullptr,
+                    this->params.ubatch.embd_row != nullptr, params.ubatch.embd_row != nullptr);
+        }
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: cannot reuse graph due to incompatible graph parameters\n", __func__);
         }
@@ -1726,6 +1734,9 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
 
     for (auto & input : inputs) {
         const bool cur = input->can_reuse(params);
+        if (prof && !cur && params.ubatch.n_tokens <= 16) {
+            fprintf(stderr, "reuse_fail: input %s n_tokens=%u\n", typeid(*input).name(), params.ubatch.n_tokens);
+        }
 
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: can_reuse = %d\n", "placeholder", cur);
