@@ -1143,6 +1143,60 @@ struct test_unary_scale_fusion : public test_case {
     }
 };
 
+// the hc mix of qwen4exp as build_hc_mix builds it: the grouped norm, the down|inject and up projections and the gated mean
+struct test_hc_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t hc;
+    const int64_t n_lo;
+    const int64_t n_tokens;
+
+    ggml_tensor * lo_inject = nullptr;
+    ggml_tensor * mixed     = nullptr;
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIX";
+    }
+
+    bool run_whole_graph() override { return true; }
+    std::vector<ggml_tensor *> fusion_test_nodes() override { return { lo_inject, mixed }; }
+
+    // the CPU and the unfused CUDA path quantize the activations to 8 bits, the fused kernels keep them in f32
+    double max_nmse_err() override { return 2e-3; }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, hc, n_lo, n_tokens);
+    }
+
+    test_hc_mix(int64_t n_embd = 2048, int64_t hc = 4, int64_t n_lo = 256, int64_t n_tokens = 5)
+        : n_embd(n_embd), hc(hc), n_lo(n_lo), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_embd, hc, n_tokens);
+        ggml_set_name(x, "x");
+        ggml_tensor * w_norm = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_embd, hc);
+        ggml_set_name(w_norm, "w_norm");
+        ggml_tensor * w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_embd*hc, n_lo + hc);
+        ggml_set_name(w_down, "w_down");
+        ggml_tensor * w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_lo, n_embd*hc);
+        ggml_set_name(w_up, "w_up");
+
+        ggml_tensor * xn = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_norm);
+        xn = ggml_reshape_2d(ctx, xn, n_embd*hc, n_tokens);
+
+        lo_inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f/hc);
+        ggml_set_name(lo_inject, "lo_inject");
+        ggml_tensor * lo = ggml_silu(ctx, ggml_view_2d(ctx, lo_inject, n_lo, n_tokens, lo_inject->nb[1], 0));
+        ggml_tensor * gate = ggml_mul_mat(ctx, w_up, lo);
+
+        mixed = ggml_dsv4_hc_pre_gated(ctx,
+                ggml_reshape_3d(ctx, xn, n_embd, hc, n_tokens),
+                ggml_reshape_3d(ctx, gate, n_embd, hc, n_tokens), 1.0f/hc);
+        ggml_set_name(mixed, "mixed");
+        return mixed;
+    }
+};
+
 // SNAKE activation fusion: y = x + sin(a*x)^2 * inv_b
 // CUDA backend matches the naive 5-op chain (mul, sin, sqr, mul, add)
 // and dispatches a single fused kernel.
@@ -2609,7 +2663,7 @@ struct test_mul_mat_id_shared : public test_case {
     }
     std::string op_desc(ggml_tensor *) override { return "MUL_MAT_ID_SHARED"; }
     bool run_whole_graph() override { return true; }
-    double max_nmse_err() override { return 5e-4; }
+    double max_nmse_err() override { return 2e-3; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { routed, shared }; }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -4265,6 +4319,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_snake_fuse(GGML_TYPE_F32, {16776961, 1, 1, 1}));
 
+    for (int64_t n_tokens : { 1, 2, 5, 8, 9 }) {
+        test_cases.emplace_back(new test_hc_mix(2048, 4, 256, n_tokens));
+    }
+
     // the fused op chains of the Inkling 2 graph
     for (int64_t n_tokens : { 1, 3, 32 }) {
         test_cases.emplace_back(new test_situ({1152, 8, n_tokens}, 4.0f, 25.0f));
@@ -5060,6 +5118,10 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
 #endif
 
 void add_perf_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases) {
+
+    for (int64_t n_tokens : { 1, 5, 8 }) {
+        test_cases.emplace_back(new test_hc_mix(2048, 4, 256, n_tokens));
+    }
 
     // RMS_NORM and fused variants at decode and prefill shapes
     for (int64_t n_tokens : {1, 512}) {

@@ -10,3 +10,8 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
 // fused MUL(x, scale_in) -> ADD(base) -> SIGMOID -> SCALE, dst is the SCALE node
 void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_tensor * x, const ggml_tensor * scale_in,
         const ggml_tensor * base, ggml_tensor * dst);
+
+// the hc mix of qwen4exp as two kernels: RMS_NORM -> MUL(norm) -> MUL_MAT(down|inject) -> SCALE -> SILU(down) -> MUL_MAT(up) -> HC_PRE(gated)
+bool ggml_cuda_hc_mix_supported(int device, int64_t n_embd, int64_t hc, int64_t n_lo, int64_t n_tokens);
+void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
+        const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre);

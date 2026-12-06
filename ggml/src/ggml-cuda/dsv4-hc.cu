@@ -2,6 +2,10 @@
 #include "common-launch.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "unary.cuh"
+#include "vecdotq.cuh"
+
+#include <cooperative_groups.h>
 
 
 static constexpr int DSV4_HC = 4;
@@ -426,4 +430,371 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
+}
+
+static constexpr int HC_MIX_NWARPS     = 8;
+static constexpr int HC_MIX_N_EMBD     = 2048;
+static constexpr int HC_MIX_N_LO       = 256;
+static constexpr int HC_MIX_UP_E       = 8;
+static constexpr int HC_MIX_DOWN_ROWS  = 8;
+static constexpr int HC_MIX_MAX_TOKENS = 8;
+
+static __device__ __forceinline__ float hc_mix_dot4(const int q, const float4 v) {
+    return float(int8_t(q))*v.x + float(int8_t(q >> 8))*v.y + float(int8_t(q >> 16))*v.z + float(int8_t(q >> 24))*v.w;
+}
+
+// sums v over the lanes of the warp, lane l returns the sum of v[l]
+static __device__ __forceinline__ float hc_mix_reduce_scatter(float (&v)[WARP_SIZE]) {
+    const int lane = threadIdx.x % WARP_SIZE;
+#pragma unroll
+    for (int off = WARP_SIZE/2; off >= 1; off >>= 1) {
+        const bool upper = lane & off;
+#pragma unroll
+        for (int i = 0; i < off; ++i) {
+            const float send = upper ? v[i] : v[i + off];
+            const float keep = upper ? v[i + off] : v[i];
+            v[i] = keep + __shfl_xor_sync(0xffffffff, send, off, WARP_SIZE);
+        }
+    }
+    return v[0];
+}
+
+// A cluster of DSV4_HC blocks per HC_MIX_DOWN_ROWS rows of w_down, block s takes the K range of stream s and each warp a slice of it.
+// The dot products use x*w_norm, the norm of the stream scales them after the reduction.
+template <int nt>
+static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE) dsv4_hc_mix_down_f32(
+        const float * x, const float * w_norm, const char * w_down, float * xn, float * lo_inject, float * lo_act,
+        const int64_t sx1, const int64_t sx2, const int64_t sw1, const int n_rows, const int n_lo, const int64_t nb_down,
+        const int64_t sl1, const float eps, const float scale, const float bias) {
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+    constexpr int n_embd = HC_MIX_N_EMBD;
+    constexpr int R      = HC_MIX_DOWN_ROWS;
+    constexpr int kw     = n_embd/HC_MIX_NWARPS;
+    constexpr int niter  = kw/(4*WARP_SIZE);
+    constexpr int nv     = R*nt + nt;
+    constexpr int nchunk = (nv + WARP_SIZE - 1)/WARP_SIZE;
+
+    __shared__ float red[HC_MIX_NWARPS][nchunk*WARP_SIZE];
+    __shared__ float part[DSV4_HC][R*nt];
+
+    const cooperative_groups::cluster_group cluster = cooperative_groups::this_cluster();
+
+    const int s    = cluster.block_rank();
+    const int rg   = blockIdx.x / DSV4_HC;
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int r0   = rg*R;
+    const int e0   = warp*kw + 4*lane;
+
+    ggml_cuda_pdl_lc();
+
+    int   q[R][niter];
+    float d[R][niter];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = min(r0 + r, n_rows - 1);
+        const block_q8_0 * wr = (const block_q8_0 *) (w_down + row*nb_down) + (s*n_embd + warp*kw)/QK8_0 + lane/8;
+#pragma unroll
+        for (int k = 0; k < niter; ++k) {
+            q[r][k] = get_int_b2(wr[4*k].qs, lane % 8);
+            d[r][k] = __half2float(wr[4*k].d);
+        }
+    }
+    float4 wn[niter];
+#pragma unroll
+    for (int k = 0; k < niter; ++k) {
+        wn[k] = *(const float4 *) (w_norm + s*sw1 + e0 + k*4*WARP_SIZE);
+    }
+
+    ggml_cuda_pdl_sync();
+
+    float4 xw[nt][niter];
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+#pragma unroll
+        for (int k = 0; k < niter; ++k) {
+            xw[t][k] = *(const float4 *) (x + s*sx1 + t*sx2 + e0 + k*4*WARP_SIZE);
+        }
+    }
+
+    float v[nchunk][WARP_SIZE];
+#pragma unroll
+    for (int c = 0; c < nchunk; ++c) {
+#pragma unroll
+        for (int i = 0; i < WARP_SIZE; ++i) {
+            v[c][i] = 0.0f;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < nt; ++t) {
+#pragma unroll
+        for (int k = 0; k < niter; ++k) {
+            float4 & a = xw[t][k];
+            v[(R*nt + t)/WARP_SIZE][(R*nt + t)%WARP_SIZE] += a.x*a.x + a.y*a.y + a.z*a.z + a.w*a.w;
+            a.x *= wn[k].x;
+            a.y *= wn[k].y;
+            a.z *= wn[k].z;
+            a.w *= wn[k].w;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                v[(r*nt + t)/WARP_SIZE][(r*nt + t)%WARP_SIZE] += d[r][k]*hc_mix_dot4(q[r][k], a);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < nchunk; ++c) {
+        red[warp][c*WARP_SIZE + lane] = hc_mix_reduce_scatter(v[c]);
+    }
+    __syncthreads();
+
+    const int j = threadIdx.x;
+    if (j < R*nt) {
+        const int t = j % nt;
+        float sum = 0.0f;
+        float ss  = 0.0f;
+#pragma unroll
+        for (int w = 0; w < HC_MIX_NWARPS; ++w) {
+            sum += red[w][j];
+            ss  += red[w][R*nt + t];
+        }
+        cluster.map_shared_rank(&part[0][0], 0)[s*R*nt + j] = sum*rsqrtf(ss/n_embd + eps);
+    }
+    if (rg == 0) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            float ss = 0.0f;
+#pragma unroll
+            for (int w = 0; w < HC_MIX_NWARPS; ++w) {
+                ss += red[w][R*nt + t];
+            }
+            const float rstd = rsqrtf(ss/n_embd + eps);
+#pragma unroll
+            for (int k = 0; k < niter; ++k) {
+                const float4 a = xw[t][k];
+                *(float4 *) (xn + s*n_embd + t*DSV4_HC*n_embd + e0 + k*4*WARP_SIZE) = make_float4(a.x*rstd, a.y*rstd, a.z*rstd, a.w*rstd);
+            }
+        }
+    }
+
+    cluster.sync();
+
+    if (s == 0 && j < R*nt) {
+        const int r   = j / nt;
+        const int t   = j % nt;
+        const int row = r0 + r;
+        if (row < n_rows) {
+            float val = 0.0f;
+#pragma unroll
+            for (int ss = 0; ss < DSV4_HC; ++ss) {
+                val += part[ss][j];
+            }
+            val = val*scale + bias;
+            lo_inject[row + t*sl1] = val;
+            if (row < n_lo) {
+                lo_act[row + t*n_lo] = ggml_cuda_op_silu_single(val);
+            }
+        }
+    }
+#else
+    GGML_UNUSED_VARS(x, w_norm, w_down, xn, lo_inject, lo_act, sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
+    NO_DEVICE_CODE;
+#endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+}
+
+// One block per HC_MIX_UP_E positions: the gate rows of those positions in every stream, then the gated mean over the streams.
+// Warp w takes rows w, w + HC_MIX_NWARPS, ... so the values of lo_act that a lane reads serve all of its rows.
+template <int nt>
+static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE) dsv4_hc_mix_up_f32(
+        const float * xn, const float * lo_act, const char * w_up, float * dst, const int64_t nb_up, const int64_t sd1, const float scale) {
+    constexpr int n_embd = HC_MIX_N_EMBD;
+    constexpr int n_lo   = HC_MIX_N_LO;
+    constexpr int E      = HC_MIX_UP_E;
+    constexpr int nrows  = DSV4_HC*E;
+    constexpr int rpw    = nrows/HC_MIX_NWARPS;
+    constexpr int niter  = n_lo/(4*WARP_SIZE);
+    constexpr int nthr   = HC_MIX_NWARPS*WARP_SIZE;
+    static_assert(rpw*nt <= WARP_SIZE, "one reduced value per lane");
+    static_assert(E*nt <= nthr, "one thread per output");
+
+    __shared__ float ls[nt*n_lo];
+    __shared__ float gs[nrows*nt];
+
+    const int warp = threadIdx.x / WARP_SIZE;
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int e0   = blockIdx.x*E;
+    const int el   = threadIdx.x % E;
+    const int to   = threadIdx.x / E;
+
+    ggml_cuda_pdl_lc();
+
+    int   q[rpw][niter];
+    float d[rpw][niter];
+#pragma unroll
+    for (int i = 0; i < rpw; ++i) {
+        const int lr  = warp + i*HC_MIX_NWARPS;
+        const int row = (lr / E)*n_embd + e0 + lr % E;
+        const block_q8_0 * wr = (const block_q8_0 *) (w_up + row*nb_up) + lane/8;
+#pragma unroll
+        for (int k = 0; k < niter; ++k) {
+            q[i][k] = get_int_b2(wr[4*k].qs, lane % 8);
+            d[i][k] = __half2float(wr[4*k].d);
+        }
+    }
+
+    ggml_cuda_pdl_sync();
+
+    float lv[(nt*n_lo + nthr - 1)/nthr];
+#pragma unroll
+    for (int j = 0; j < (nt*n_lo + nthr - 1)/nthr; ++j) {
+        const int idx = threadIdx.x + j*nthr;
+        lv[j] = idx < nt*n_lo ? lo_act[idx] : 0.0f;
+    }
+    float xr[DSV4_HC];
+    if (to < nt) {
+#pragma unroll
+        for (int s = 0; s < DSV4_HC; ++s) {
+            xr[s] = xn[s*n_embd + e0 + el + to*DSV4_HC*n_embd];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < (nt*n_lo + nthr - 1)/nthr; ++j) {
+        const int idx = threadIdx.x + j*nthr;
+        if (idx < nt*n_lo) {
+            ls[idx] = lv[j];
+        }
+    }
+    __syncthreads();
+
+    float v[WARP_SIZE];
+#pragma unroll
+    for (int i = 0; i < WARP_SIZE; ++i) {
+        v[i] = 0.0f;
+    }
+#pragma unroll
+    for (int k = 0; k < niter; ++k) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            const float4 a = *(const float4 *) (ls + t*n_lo + k*4*WARP_SIZE + 4*lane);
+#pragma unroll
+            for (int i = 0; i < rpw; ++i) {
+                v[i*nt + t] += d[i][k]*hc_mix_dot4(q[i][k], a);
+            }
+        }
+    }
+    const float g = hc_mix_reduce_scatter(v);
+    if (lane < rpw*nt) {
+        gs[(warp + (lane / nt)*HC_MIX_NWARPS)*nt + lane % nt] = g;
+    }
+    __syncthreads();
+
+    if (to < nt) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int s = 0; s < DSV4_HC; ++s) {
+            sum += xr[s] * (1.0f / (1.0f + expf(-gs[(s*E + el)*nt + to])));
+        }
+        dst[e0 + el + to*sd1] = scale*sum;
+    }
+}
+
+bool ggml_cuda_hc_mix_supported(const int device, const int64_t n_embd, const int64_t hc, const int64_t n_lo, const int64_t n_tokens) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED_VARS(device, n_embd, hc, n_lo, n_tokens);
+    return false;
+#else
+    static const bool disabled = getenv("GGML_CUDA_DISABLE_HC_MIX_FUSION") != nullptr && atoi(getenv("GGML_CUDA_DISABLE_HC_MIX_FUSION")) != 0;
+    const int cc = ggml_cuda_info().devices[device].cc;
+    return !disabled && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_HOPPER &&
+        n_embd == HC_MIX_N_EMBD && hc == DSV4_HC && n_lo == HC_MIX_N_LO && n_tokens >= 1 && n_tokens <= HC_MIX_MAX_TOKENS;
+#endif // defined(GGML_USE_HIP)
+}
+
+#if !defined(GGML_USE_HIP)
+template <int nt>
+static void hc_mix_launch(ggml_backend_cuda_context & ctx, const float * x, const float * w_norm, const char * w_down, const char * w_up,
+        float * xn, float * lo_inject, float * lo_act, float * dst,
+        const int64_t sx1, const int64_t sx2, const int64_t sw1, const int n_rows, const int n_lo, const int64_t nb_down, const int64_t nb_up,
+        const int64_t sl1, const int64_t sd1, const float eps, const float scale, const float bias, const float pre_scale) {
+    const cudaStream_t stream = ctx.stream();
+
+    auto kdown = dsv4_hc_mix_down_f32<nt>;
+    const size_t smem = 0;
+
+    cudaLaunchAttribute attrs[2] = {};
+    attrs[0].id               = cudaLaunchAttributeClusterDimension;
+    attrs[0].val.clusterDim.x = DSV4_HC;
+    attrs[0].val.clusterDim.y = 1;
+    attrs[0].val.clusterDim.z = 1;
+    unsigned int nattrs = 1;
+#if defined(GGML_CUDA_USE_PDL)
+    if (ggml_cuda_kernel_can_use_pdl(reinterpret_cast<const void *>(kdown))) {
+        attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[1].val.programmaticStreamSerializationAllowed = 1;
+        nattrs = 2;
+    }
+#endif // defined(GGML_CUDA_USE_PDL)
+
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim          = dim3(DSV4_HC*((n_rows + HC_MIX_DOWN_ROWS - 1)/HC_MIX_DOWN_ROWS), 1, 1);
+    cfg.blockDim         = dim3(HC_MIX_NWARPS*WARP_SIZE, 1, 1);
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream           = stream;
+    cfg.attrs            = attrs;
+    cfg.numAttrs         = nattrs;
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kdown, x, w_norm, w_down, xn, lo_inject, lo_act,
+            sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias));
+
+    const ggml_cuda_kernel_launch_params params(dim3(HC_MIX_N_EMBD/HC_MIX_UP_E, 1, 1), dim3(HC_MIX_NWARPS*WARP_SIZE, 1, 1), 0, stream);
+    ggml_cuda_kernel_launch(dsv4_hc_mix_up_f32<nt>, params, (const float *) xn, (const float *) lo_act, w_up, dst, nb_up, sd1, pre_scale);
+}
+#endif // !defined(GGML_USE_HIP)
+
+void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
+        const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre) {
+#if defined(GGML_USE_HIP)
+    GGML_UNUSED_VARS(ctx, rms, mul, mm_down, scale, mm_up, pre);
+    GGML_ABORT("hc mix fusion needs clusters");
+#else
+    const ggml_tensor * x      = rms->src[0];
+    const ggml_tensor * w_norm = mul->src[1];
+    const ggml_tensor * w_down = mm_down->src[0];
+    const ggml_tensor * w_up   = mm_up->src[0];
+
+    const int64_t n_embd = x->ne[0];
+    const int64_t nt     = x->ne[2];
+    const int     n_rows = w_down->ne[1];
+    const int     n_lo   = w_up->ne[0];
+
+    const float eps       = ggml_get_op_params_f32(rms, 0);
+    const float sc        = ggml_get_op_params_f32(scale, 0);
+    const float bias      = ggml_get_op_params_f32(scale, 1);
+    const float pre_scale = ggml_get_op_params_f32(pre, 0);
+
+    const int64_t sx1 = x->nb[1] / sizeof(float);
+    const int64_t sx2 = x->nb[2] / sizeof(float);
+    const int64_t sw1 = w_norm->ne[1] == 1 ? 0 : w_norm->nb[1] / sizeof(float);
+    const int64_t sl1 = scale->nb[1] / sizeof(float);
+    const int64_t sd1 = pre->nb[1] / sizeof(float);
+
+    ggml_cuda_pool_alloc<float> xn(ctx.pool(), DSV4_HC*n_embd*nt);
+    ggml_cuda_pool_alloc<float> lo(ctx.pool(), n_lo*nt);
+
+#define HC_MIX_CASE(n) \
+    case n: hc_mix_launch<n>(ctx, (const float *) x->data, (const float *) w_norm->data, (const char *) w_down->data, (const char *) w_up->data, \
+            xn.get(), (float *) scale->data, lo.get(), (float *) pre->data, sx1, sx2, sw1, n_rows, n_lo, w_down->nb[1], w_up->nb[1], \
+            sl1, sd1, eps, sc, bias, pre_scale); break;
+
+    switch (nt) {
+        HC_MIX_CASE(1)
+        HC_MIX_CASE(2)
+        HC_MIX_CASE(3)
+        HC_MIX_CASE(4)
+        HC_MIX_CASE(5)
+        HC_MIX_CASE(6)
+        HC_MIX_CASE(7)
+        HC_MIX_CASE(8)
+        default: GGML_ABORT("unsupported hc mix batch");
+    }
+#undef HC_MIX_CASE
+#endif // defined(GGML_USE_HIP)
 }
