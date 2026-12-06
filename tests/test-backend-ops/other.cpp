@@ -5242,6 +5242,13 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
         test_cases.emplace_back(new test_pad(GGML_TYPE_F32, { 5120, n, 1, 1 }, 3, 0, false));
     }
 
+    // one column of Q8_0 with F32 activations: the Inkling 2 projections and LM head
+    for (int64_t k : {2304, 3072}) {
+        for (int64_t m : {384, 1024, 2304, 3072, 201024}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, m, 1, k, {1, 1}, {1, 1}));
+        }
+    }
+
     // DSV4_HC_PRE: n_tokens 1 is decode, 128 and 512 are prompt batches
     for (int64_t n_tokens : {1, 128, 512}) {
         test_cases.emplace_back(new test_dsv4_hc_pre(4096, 4, n_tokens));       // DeepSeek-V4-Flash
