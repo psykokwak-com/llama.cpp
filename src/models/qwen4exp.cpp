@@ -2,10 +2,12 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-mmap.h"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cstring>
+#include <mutex>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1719,6 +1721,14 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
     {
         ggml_tensor * ple = model.per_layer_tok_embd;
+
+        static std::once_flag populate_once;
+        std::call_once(populate_once, [ple] {
+            const char * env = getenv("LLAMA_PLE_POPULATE");
+            if ((!env || atoi(env) != 0) && ple->buffer && ggml_backend_buffer_is_host(ple->buffer)) {
+                llama_populate_resident_async(ple->data, ggml_nbytes(ple));
+            }
+        });
 
         const bool prefetch = model.can_prefetch.count(ple);
         if (prefetch) {

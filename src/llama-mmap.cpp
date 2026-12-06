@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <cerrno>
 #include <algorithm>
+#include <chrono>
+#include <thread>
 
 #ifdef __has_include
     #if __has_include(<unistd.h>)
@@ -1088,6 +1090,57 @@ const bool llama_mlock::SUPPORTED = true;
 #else
 const bool llama_mlock::SUPPORTED = false;
 #endif
+
+void llama_populate_resident_async(const void * addr, size_t size) {
+#if defined(__linux__)
+#ifndef MADV_POPULATE_READ
+#define MADV_POPULATE_READ 22
+#endif
+    const size_t    page  = (size_t) sysconf(_SC_PAGESIZE);
+    const uintptr_t first = (uintptr_t) addr / page * page;
+    const uintptr_t last  = ((uintptr_t) addr + size + page - 1) / page * page;
+    if (!addr || size == 0 || page == 0) {
+        return;
+    }
+
+    std::thread([first, last, page]() {
+        const size_t chunk = 64u << 20;
+        const int64_t t0 = ggml_time_us();
+        std::vector<unsigned char> vec(chunk / page);
+        std::vector<bool> done((last - first + chunk - 1) / chunk, false);
+        size_t n_done = 0;
+        while (n_done < done.size() && ggml_time_us() - t0 < 3600ll*1000*1000) {
+            for (size_t i = 0; i < done.size(); ++i) {
+                if (done[i]) {
+                    continue;
+                }
+                const uintptr_t beg = first + i*chunk;
+                const size_t    len = std::min<size_t>(chunk, last - beg);
+                if (mincore((void *) beg, len, vec.data()) != 0) {
+                    continue;
+                }
+                const size_t npg = len / page;
+                bool resident = true;
+                for (size_t k = 0; k < npg && resident; ++k) {
+                    resident = vec[k] & 1;
+                }
+                if (resident && madvise((void *) beg, len, MADV_POPULATE_READ) == 0) {
+                    done[i] = true;
+                    n_done++;
+                }
+            }
+            if (n_done < done.size()) {
+                std::this_thread::sleep_for(std::chrono::seconds(2));
+            }
+        }
+        LLAMA_LOG_INFO("%s: mapped %zu of %zu MiB in %.1f s\n", __func__,
+                std::min<size_t>(n_done*(chunk >> 20), (last - first) >> 20), (size_t) ((last - first) >> 20), (ggml_time_us() - t0)/1e6);
+    }).detach();
+#else
+    GGML_UNUSED(addr);
+    GGML_UNUSED(size);
+#endif
+}
 
 void llama_prefetch(llama_memory_ranges mr) {
 #if defined(__linux__) || defined(__APPLE__) || (defined(_WIN32) && _WIN32_WINNT >= 0x602)

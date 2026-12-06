@@ -89,3 +89,7 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
+
+// Map the pages of [addr, addr + size) that are already in the page cache, in the background, so reading them does not fault.
+// It never reads from the disk: a range that is not resident yet is retried until it is.
+void llama_populate_resident_async(const void * addr, size_t size);
