@@ -2966,6 +2966,30 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
+// graphs of at most this many tokens are captured whole: their chunk boundaries cost more than the overlap of capture and run gains
+static int64_t ggml_cuda_graph_whole_max_tokens() {
+    static const int64_t n = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_WHOLE_MAX_TOKENS");
+        return env != nullptr ? atoll(env) : 16;
+    }();
+    return n;
+}
+
+static int64_t ggml_cuda_graph_n_tokens(const ggml_cgraph * cgraph) {
+    int64_t n_moe   = -1;
+    int64_t n_dense = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        if (node->op == GGML_OP_MUL_MAT_ID && node->src[1] != nullptr) {
+            n_moe = std::max(n_moe, node->src[1]->ne[2]);
+        } else if (node->op == GGML_OP_MUL_MAT && node->src[1] != nullptr && node->src[0]->buffer != nullptr &&
+                ggml_backend_buffer_get_usage(node->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            n_dense = std::max(n_dense, node->src[1]->ne[1]);
+        }
+    }
+    return n_moe >= 0 ? n_moe : n_dense;
+}
+
 // end the capture of chunk `idx`, update or create its executable and launch it
 static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph, size_t idx) {
     cudaGraph_t cuda_graph = nullptr;
@@ -3003,7 +3027,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
 #ifdef USE_CUDA_GRAPH
     ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
-    const int         chunk_size = ggml_cuda_graph_chunk_size();
+    const int64_t     n_tokens   = use_cuda_graph && cuda_graph_update_required ? ggml_cuda_graph_n_tokens(cgraph) : -1;
+    const int         chunk_size = n_tokens >= 0 && n_tokens <= ggml_cuda_graph_whole_max_tokens() ? 0 : ggml_cuda_graph_chunk_size();
     int               chunk_end  = chunk_size;
     size_t            n_chunks   = 0;
 #endif // USE_CUDA_GRAPH
