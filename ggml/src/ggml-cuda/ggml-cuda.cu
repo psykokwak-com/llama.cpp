@@ -1061,6 +1061,27 @@ static __global__ void ggml_cuda_mapped_copy_batch(const __grid_constant__ ggml_
     }
 }
 
+static __global__ void ggml_cuda_gate_wait(volatile unsigned * gate, const unsigned seq, const unsigned long long timeout_ns) {
+    unsigned long long t0;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    while ((int) (gate[0] - seq) < 0) {
+        unsigned long long t;
+        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+        if (t - t0 > timeout_ns) {
+            gate[1] = seq;
+            __threadfence_system();
+            return;
+        }
+        __nanosleep(256);
+    }
+}
+
+struct ggml_cuda_gate_src {
+    char *       slot;
+    const void * src;
+    size_t       size;
+};
+
 struct ggml_cuda_h2d_staging {
     int         device = -1;
     char *      buf    = nullptr;
@@ -1075,6 +1096,15 @@ struct ggml_cuda_h2d_staging {
     int                 n_pending      = 0;
     uint32_t            max_pending    = 0;
     cudaStream_t        pending_stream = nullptr;
+
+    // [0] the last seq the host opened, [1] the last seq the GPU stopped waiting for
+    unsigned *                      gate          = nullptr;
+    unsigned *                      gate_dev      = nullptr;
+    unsigned                        gate_seq      = 0;
+    bool                            gate_armed    = false;
+    bool                            gate_checked  = false;
+    bool                            gate_declined = false;
+    std::vector<ggml_cuda_gate_src> gate_srcs;
 
     void flush() {
         if (n_pending == 0) {
@@ -1099,10 +1129,13 @@ struct ggml_cuda_h2d_staging {
         if (buf != nullptr) {
             CUDA_CHECK(cudaFreeHost(buf));
         }
+        if (gate != nullptr) {
+            CUDA_CHECK(cudaFreeHost(gate));
+        }
     }
 
-    bool copy(void * dst_dev, const void * src_host, size_t size, int dev, cudaStream_t stream) {
-        if (failed || size > GGML_CUDA_H2D_STAGING_CHUNK) {
+    bool init(int dev) {
+        if (failed) {
             return false;
         }
         if (buf == nullptr) {
@@ -1121,6 +1154,69 @@ struct ggml_cuda_h2d_staging {
                 CUDA_CHECK(cudaEventCreateWithFlags(&events[i], cudaEventDisableTiming));
             }
         }
+        return true;
+    }
+
+    bool arm(int dev, cudaStream_t stream) {
+        if (!init(dev)) {
+            return false;
+        }
+        if (gate == nullptr) {
+            if (cudaHostAlloc((void **) &gate, 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer((void **) &gate_dev, gate, 0) != cudaSuccess) {
+                (void) cudaGetLastError();
+                gate = nullptr;
+                return false;
+            }
+            memset(gate, 0, 64);
+        }
+        GGML_ASSERT(!gate_armed && !gate_declined);
+        flush();
+        ++gate_seq;
+        ggml_cuda_gate_wait<<<1, 1, 0, stream>>>(gate_dev, gate_seq, 250ull*1000*1000);
+        CUDA_CHECK(cudaGetLastError());
+        gate_srcs.clear();
+        gate_armed    = true;
+        gate_checked  = false;
+        return true;
+    }
+
+    // a capture or a direct run may synchronize the stream, so only the replay of a captured graph waits behind the gate
+    void check(bool replay) {
+        if (!gate_armed || gate_checked) {
+            return;
+        }
+        gate_checked = true;
+        if (!replay) {
+            ((volatile unsigned *) gate)[0] = gate_seq;
+            gate_armed    = false;
+            gate_declined = true;
+        }
+    }
+
+    // false when the queued work did not wait for the refreshed inputs
+    bool open() {
+        if (gate_declined) {
+            gate_declined = false;
+            return false;
+        }
+        GGML_ASSERT(gate_armed);
+        for (const auto & g : gate_srcs) {
+            memcpy(g.slot, g.src, g.size);
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        ((volatile unsigned *) gate)[0] = gate_seq;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        const bool fresh = ((volatile unsigned *) gate)[1] != gate_seq;
+        gate_armed = false;
+        gate_srcs.clear();
+        return fresh;
+    }
+
+    bool copy(void * dst_dev, const void * src_host, size_t size, int dev, cudaStream_t stream) {
+        if (size > GGML_CUDA_H2D_STAGING_CHUNK || !init(dev)) {
+            return false;
+        }
         const size_t aligned = (size + 15) & ~size_t(15);
         if (offset + aligned > GGML_CUDA_H2D_STAGING_CHUNK) {
             flush();
@@ -1138,6 +1234,9 @@ struct ggml_cuda_h2d_staging {
         char * slot = buf + (size_t) chunk * GGML_CUDA_H2D_STAGING_CHUNK + offset;
         memcpy(slot, src_host, size);
         offset += aligned;
+        if (gate_armed) {
+            gate_srcs.push_back({ slot, src_host, size });
+        }
         if (ggml_cuda_h2d_kernel_enabled()) {
             if (n_pending == GGML_CUDA_H2D_BATCH || (n_pending > 0 && pending_stream != stream)) {
                 flush();
@@ -2653,9 +2752,38 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     return true;
 }
 
+static ggml_cuda_h2d_staging * ggml_cuda_find_h2d_staging(const ggml_backend_cuda_context * ctx) {
+    std::lock_guard<std::mutex> lock(ggml_cuda_h2d_staging_mutex);
+    auto it = ggml_cuda_h2d_stagings.find(ctx);
+    return it != ggml_cuda_h2d_stagings.end() ? it->second.get() : nullptr;
+}
+
+// the next graph compute queues a wait on the stream until ggml_backend_cuda_gate_open: the work queued after it can be
+// submitted before its inputs are final, the staged host inputs are copied again from their sources on open
+static bool ggml_backend_cuda_gate_arm(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    if (!ggml_cuda_h2d_staging_enabled() || !ggml_cuda_h2d_kernel_enabled() || cuda_ctx->curr_stream_no != 0) {
+        return false;
+    }
+    ggml_cuda_set_device(cuda_ctx->device);
+    return ggml_cuda_get_h2d_staging(cuda_ctx)->arm(cuda_ctx->device, cuda_ctx->stream());
+}
+
+// returns false if the GPU gave up waiting, then the queued work ran on the inputs as they were before open
+static bool ggml_backend_cuda_gate_open(ggml_backend_t backend) {
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    return ggml_cuda_get_h2d_staging(cuda_ctx)->open();
+}
+
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
+
     ggml_cuda_h2d_flush(cuda_ctx);
+
+    ggml_cuda_h2d_staging * staging = ggml_cuda_find_h2d_staging(cuda_ctx);
+    if (staging != nullptr && staging->gate_armed) {
+        return;
+    }
 
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
@@ -3170,7 +3298,6 @@ static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, co
 
 static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
-    ggml_cuda_h2d_flush(cuda_ctx);
 
     ggml_cuda_set_device(cuda_ctx->device);
 
@@ -3218,6 +3345,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
         }
     }
 #endif // USE_CUDA_GRAPH
+
+    if (ggml_cuda_h2d_staging * staging = ggml_cuda_find_h2d_staging(cuda_ctx); staging != nullptr) {
+        staging->check(use_cuda_graph && !cuda_graph_update_required);
+    }
+    ggml_cuda_h2d_flush(cuda_ctx);
 
     if (use_cuda_graph && cuda_graph_update_required) {
         // Start CUDA graph capture
@@ -4837,6 +4969,12 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_gate_arm") == 0) {
+        return (void *)ggml_backend_cuda_gate_arm;
+    }
+    if (strcmp(name, "ggml_backend_gate_open") == 0) {
+        return (void *)ggml_backend_cuda_gate_open;
     }
     return nullptr;
 }
