@@ -1619,10 +1619,20 @@ public:
 
     bool can_reuse(const llm_graph_params & params) override {
         mctx = params.mctx ? static_cast<const llama_memory_hybrid_idx_context *>(params.mctx)->get_attn() : nullptr;
-        return rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
+        if (emb_direct) {
+            return emb_direct->ne[1] == params.ubatch.n_tokens;
+        }
+        return rows && rows->ne[0] == (int64_t) model.hparams.ple_n_heads * params.ubatch.n_tokens;
     }
 
-    ggml_tensor * rows = nullptr;   // I32 [ple_n_heads * n_tokens]
+    static bool can_direct_gather(const llama_model & m) {
+        const ggml_tensor * ple = m.per_layer_tok_embd;
+        return ple && ple->data && ple->buffer && ggml_backend_buffer_is_host(ple->buffer) &&
+               ggml_get_type_traits(ple->type)->to_float != nullptr;
+    }
+
+    ggml_tensor * rows       = nullptr;   // I32 [ple_n_heads * n_tokens] (graph get_rows path)
+    ggml_tensor * emb_direct = nullptr;   // F32 [ple_head_dim * ple_n_heads, n_tokens] (direct host gather for decode)
 
     const llama_model & model;
 
@@ -1631,6 +1641,7 @@ public:
 
     // scratch, reused across set_input() calls
     std::vector<llama_token> prev;
+    std::vector<float>       scratch_emb;
 };
 
 void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
@@ -1715,6 +1726,41 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
     }
 
+    if (emb_direct) {
+        const ggml_tensor * ple = model.per_layer_tok_embd;
+        const int64_t head_dim  = hparams.ple_head_dim;
+        const int64_t row_bytes = ple->nb[1];
+        const char  * ple_base  = (const char *) ple->data;
+        const auto    to_float  = ggml_get_type_traits(ple->type)->to_float;
+        const bool    has_scale = model.per_layer_tok_embd_s != nullptr;
+        const float   scale     = model.per_layer_tok_embd_scale;
+
+        const bool direct_host = emb_direct->buffer && ggml_backend_buffer_is_host(emb_direct->buffer);
+        float * out = nullptr;
+        if (direct_host) {
+            out = (float *) emb_direct->data;
+        } else {
+            scratch_emb.resize((size_t) idx.size() * (size_t) head_dim);
+            out = scratch_emb.data();
+        }
+
+        for (size_t k = 0; k < idx.size(); ++k) {
+            const int64_t r = idx[k];
+            float * dst_row = out + k * (size_t) head_dim;
+            to_float(ple_base + r * row_bytes, dst_row, head_dim);
+            if (has_scale) {
+                for (int64_t j = 0; j < head_dim; ++j) {
+                    dst_row[j] *= scale;
+                }
+            }
+        }
+
+        if (!direct_host) {
+            ggml_backend_tensor_set(emb_direct, out, 0, scratch_emb.size() * sizeof(float));
+        }
+        return;
+    }
+
     ggml_backend_tensor_set(rows, idx.data(), 0, idx.size()*ggml_element_size(rows));
 }
 
@@ -1765,6 +1811,21 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
 
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
+
+    // For CPU-resident PLE weights, gather directly on the host thread into a CPU-backed input
+    // tensor so the GPU graph has zero CPU compute splits (no threadpool wake/barrier stall)
+    // and keeps identical backend assignments across reserve/prefill/decode (zero reallocs).
+    if (llm_graph_input_qwen4exp_ple::can_direct_gather(model)) {
+        ggml_tensor * emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
+        ggml_set_input(emb);
+        if (sched && backend_cpu) {
+            ggml_backend_sched_set_tensor_backend(sched, emb, backend_cpu);
+        }
+        ple_inp->emb_direct = emb;
+        res->add_input(std::move(ple_inp));
+        cb(emb, "ple_embd", -1);
+        return emb;
+    }
 
     ple_inp->rows = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_heads * n_tokens);
     ggml_set_input(ple_inp->rows);
