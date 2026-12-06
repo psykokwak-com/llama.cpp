@@ -13,6 +13,10 @@
 
 #include <type_traits>
 
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#include <cooperative_groups.h>
+#endif
+
 // mul_mat_q_few for NVIDIA uses the int8 MMA fragment layout and cp.async, mul_mat_q_few_wmma for RDNA the WMMA layout. Not on MUSA.
 #if !defined(GGML_USE_MUSA)
 
@@ -26,6 +30,14 @@ using namespace ggml_cuda_mma;
 static constexpr int MMQ_FEW_MAX_NCG = 3;  // max. number of column groups
 static constexpr int MMQ_FEW_NROWS   = 16; // src0 rows of one MMA tile
 static constexpr int MMQ_FEW_NWARPS  = 4;
+
+// Long rows on few tiles: the warps of a tile go to a cluster of CUDA blocks, each with a deeper ring.
+#if defined(GGML_USE_HIP)
+static constexpr int MMQ_FEW_NCL = 1;
+#else
+static constexpr int MMQ_FEW_NCL = 4;
+#endif
+static constexpr int MMQ_FEW_NSTAGES_CLUSTER = 4;
 
 template <ggml_type type>
 static constexpr __host__ __device__ int mmq_few_unit_size_of() {
@@ -63,8 +75,8 @@ static constexpr __host__ __device__ int mmq_few_nunits_stage(const ggml_type ty
 }
 
 // A third ring stage only makes Q6_K faster, the other types get slower on large matrices.
-static constexpr __host__ __device__ int mmq_few_nstages(const ggml_type type) {
-    return type == GGML_TYPE_Q6_K ? 3 : 2;
+static constexpr __host__ __device__ int mmq_few_nstages(const ggml_type type, const int ncl = 1) {
+    return ncl > 1 ? MMQ_FEW_NSTAGES_CLUSTER : type == GGML_TYPE_Q6_K ? 3 : 2;
 }
 
 // The src0 data of a ring stage does not fill whole 16 byte chunks, it is copied from the preceding 16 byte boundary.
@@ -88,8 +100,8 @@ static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type typ
     return mmq_few_unaligned(type, nunits_stage) && nchunks % 2 == 0 ? 16*(nchunks + 1) : 16*nchunks;
 }
 
-static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
-    return MMQ_FEW_NWARPS*mmq_few_nstages(type)*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4));
+static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int ncg, const int nmt, const bool fp4, const int ncl = 1) {
+    return MMQ_FEW_NWARPS/ncl*mmq_few_nstages(type, ncl)*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4));
 }
 
 // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
@@ -112,22 +124,53 @@ static constexpr __host__ __device__ bool mmq_few_ksplit(const bool has_ids, con
 
 // A warp iterates over its units with a stride, the ring needs no more stages than the iterations of the first warp.
 // Short rows then take less shared memory and more blocks fit into an SM.
-static constexpr __host__ __device__ int mmq_few_nstages_used(const ggml_type type, const int ncg, const int nmt, const bool fp4,
+static constexpr __host__ __device__ int mmq_few_niter(const ggml_type type, const int ncg, const int nmt, const bool fp4,
         const bool has_ids, const int nunits) {
     const int iu_step = (mmq_few_ksplit(has_ids, nunits) ? MMQ_FEW_NWARPS : 1)*mmq_few_nunits_stage(type, ncg, nmt, fp4);
-    const int niter   = (nunits + iu_step - 1)/iu_step;
-    return niter < mmq_few_nstages(type) ? (niter > 0 ? niter : 1) : mmq_few_nstages(type);
+    return (nunits + iu_step - 1)/iu_step;
+}
+
+static constexpr __host__ __device__ int mmq_few_nstages_used(const ggml_type type, const int ncg, const int nmt, const bool fp4,
+        const bool has_ids, const int nunits, const int ncl = 1) {
+    const int niter = mmq_few_niter(type, ncg, nmt, fp4, has_ids, nunits);
+    return niter < mmq_few_nstages(type, ncl) ? (niter > 0 ? niter : 1) : mmq_few_nstages(type, ncl);
 }
 
 static constexpr __host__ __device__ int mmq_few_nbytes_shared_used(const ggml_type type, const int ncg, const int nmt, const bool fp4,
-        const bool has_ids, const int nunits) {
-    const int nbytes_ring = MMQ_FEW_NWARPS*mmq_few_nstages_used(type, ncg, nmt, fp4, has_ids, nunits)*nmt*MMQ_FEW_NROWS*
+        const bool has_ids, const int nunits, const int ncl = 1) {
+    const int nbytes_ring = MMQ_FEW_NWARPS/ncl*mmq_few_nstages_used(type, ncg, nmt, fp4, has_ids, nunits, ncl)*nmt*MMQ_FEW_NROWS*
         mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4));
     const int nbytes_sum  = (MMQ_FEW_NWARPS - 1)*nmt*ncg*4*32*int(sizeof(float));
     return nbytes_ring > nbytes_sum ? nbytes_ring : nbytes_sum;
 }
 
 #if defined(CP_ASYNC_AVAILABLE)
+
+// With a cluster, the partial sums of the warps go to the shared memory of the first CUDA block of the tile.
+template <int ncl>
+static __device__ __forceinline__ void mmq_few_sync() {
+    if constexpr (ncl > 1) {
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+        cooperative_groups::this_cluster().sync();
+#else
+        NO_DEVICE_CODE;
+#endif
+    } else {
+        __syncthreads();
+    }
+}
+
+template <int ncl>
+static __device__ __forceinline__ float * mmq_few_rank0(float * p) {
+    if constexpr (ncl > 1) {
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+        return cooperative_groups::this_cluster().map_shared_rank(p, 0);
+#else
+        NO_DEVICE_CODE;
+#endif
+    }
+    return p;
+}
 
 // The src1 fragments of a lane for one unit of 256 values, see quantize.cuh.
 struct mmq_few_y_frag {
@@ -749,7 +792,7 @@ static __device__ __forceinline__ void mmq_few_write_back(
 
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
-template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4>
+template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, int ncl>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
@@ -764,6 +807,7 @@ static __global__ void mul_mat_q_few(
     static_assert(!has_ids || (ncg == 1 && nmt == 1), "unsupported MUL_MAT_ID config");
     static_assert(!fp4 || (type == GGML_TYPE_NVFP4 && !has_ids), "4-bit src1 is only supported for NVFP4 MUL_MAT");
     static_assert(type != GGML_TYPE_F8_E4M3 || !has_ids, "F8_E4M3 is only supported for MUL_MAT");
+    static_assert(ncl == 1 || (!has_ids && nwarps % ncl == 0), "unsupported cluster config");
 
     constexpr bool f16_y = type == GGML_TYPE_F8_E4M3; // FP16 src1
     using y_frag_t = std::conditional_t<fp4, mmq_few_y_fp4, std::conditional_t<f16_y, mmq_few_y_f16, mmq_few_y_frag>>;
@@ -772,7 +816,7 @@ static __global__ void mul_mat_q_few(
     constexpr int  unit_size    = mmq_few_unit_size(type);
     constexpr int  nrows        = nmt*MMQ_FEW_NROWS;
     constexpr int  nunits_stage = mmq_few_nunits_stage(type, ncg, nmt, fp4);
-    constexpr int  nstages      = mmq_few_nstages(type);
+    constexpr int  nstages      = mmq_few_nstages(type, ncl);
     constexpr bool unaligned    = mmq_few_unaligned(type, nunits_stage);
     constexpr int  nchunks      = mmq_few_nchunks(type, nunits_stage);
     constexpr int  sram_stride  = mmq_few_sram_stride(type, nunits_stage);
@@ -781,12 +825,14 @@ static __global__ void mul_mat_q_few(
     static_assert(unit_size > 0, "unsupported type");
 
     extern __shared__ char data_mmq_few[];
-    char * ring = data_mmq_few + threadIdx.y*mmq_few_nstages_used(type, ncg, nmt, fp4, has_ids, nunits)*nbytes_stage;
+    char * ring = data_mmq_few + threadIdx.y*mmq_few_nstages_used(type, ncg, nmt, fp4, has_ids, nunits, ncl)*nbytes_stage;
 
+    // the warps of a tile in the order of the CUDA blocks of its cluster
+    const int  warp     = (ncl > 1 ? blockIdx.x % ncl : 0)*(nwarps/ncl) + threadIdx.y;
     const bool ksplit   = mmq_few_ksplit(has_ids, nunits);
-    const int  row0_blk = blockIdx.x*(ksplit ? nrows : nwarps*nrows);
-    const int  row0     = ksplit ? row0_blk : row0_blk + threadIdx.y*nrows;
-    const int  iu_begin = ksplit ? nunits_stage*threadIdx.y : 0;
+    const int  row0_blk = (blockIdx.x/ncl)*(ksplit ? nrows : nwarps*nrows);
+    const int  row0     = ksplit ? row0_blk : row0_blk + warp*nrows;
+    const int  iu_begin = ksplit ? nunits_stage*warp : 0;
     const int  iu_step  = ksplit ? nunits_stage*nwarps : nunits_stage;
 
     const int channel_dst = blockIdx.y;
@@ -859,7 +905,7 @@ static __global__ void mul_mat_q_few(
         for (int ir = 0; ir < (contig ? 1 : nrows_blk); ++ir) {
             const uintptr_t p0 = (uintptr_t) (x + int64_t(row0_blk + ir)*stride_row_x);
             const uintptr_t p1 = p0 + (contig ? nrows_blk*row_bytes : row_bytes);
-            for (uintptr_t p = (p0 & ~uintptr_t(127)) + 128*tid; p < p1; p += 128*nwarps*warp_size) {
+            for (uintptr_t p = (p0 & ~uintptr_t(127)) + 128*tid; p < p1; p += 128*(nwarps/ncl)*warp_size) {
                 ggml_cuda_prefetch_l2((const void *) p);
             }
         }
@@ -943,15 +989,16 @@ static __global__ void mul_mat_q_few(
         float * sum_flat = &sum[0][0][0];
 
         float * buf_sum = (float *) data_mmq_few;
-        __syncthreads();
-        if (threadIdx.y > 0) {
+        mmq_few_sync<ncl>();
+        if (warp > 0) {
+            float * buf_dst = mmq_few_rank0<ncl>(buf_sum);
 #pragma unroll
             for (int i = 0; i < nsum; ++i) {
-                buf_sum[((threadIdx.y - 1)*nsum + i)*warp_size + threadIdx.x] = sum_flat[i];
+                buf_dst[((warp - 1)*nsum + i)*warp_size + threadIdx.x] = sum_flat[i];
             }
         }
-        __syncthreads();
-        if (threadIdx.y > 0) {
+        mmq_few_sync<ncl>();
+        if (warp > 0) {
             return;
         }
 #pragma unroll
@@ -1348,8 +1395,52 @@ static bool mmq_few_is_constant(const ggml_tensor * src0) {
         !(x_root->flags & GGML_TENSOR_FLAG_PARAM);
 }
 
+#if !defined(GGML_USE_HIP)
+template <typename Kernel, typename... Args>
+static void mmq_few_launch_cluster(Kernel kernel, const ggml_cuda_kernel_launch_params & params, const int ncl, Args &&... args) {
+    cudaLaunchAttribute attrs[2] = {};
+    attrs[0].id               = cudaLaunchAttributeClusterDimension;
+    attrs[0].val.clusterDim.x = ncl;
+    attrs[0].val.clusterDim.y = 1;
+    attrs[0].val.clusterDim.z = 1;
+    unsigned int nattrs = 1;
+#if defined(GGML_CUDA_USE_PDL)
+    if (ggml_cuda_kernel_can_use_pdl(reinterpret_cast<const void *>(kernel))) {
+        attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attrs[1].val.programmaticStreamSerializationAllowed = 1;
+        nattrs = 2;
+    }
+#endif // defined(GGML_CUDA_USE_PDL)
+
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim          = params.block_nums;
+    cfg.blockDim         = params.block_dims;
+    cfg.dynamicSmemBytes = params.shmem;
+    cfg.stream           = params.stream;
+    cfg.attrs            = attrs;
+    cfg.numAttrs         = nattrs;
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...));
+}
+#endif // !defined(GGML_USE_HIP)
+
+// The ring of a warp cycles, so its loads wait for its earlier units: a cluster has room for all of them in flight.
+static bool mmq_few_use_cluster(const ggml_type type, const int ncg, const int nmt, const bool fp4, const int nunits, const int64_t nrows_x) {
+    static const int mode = getenv("GGML_CUDA_MMQ_FEW_CLUSTER") ? atoi(getenv("GGML_CUDA_MMQ_FEW_CLUSTER")) : 1;
+    const int id  = ggml_cuda_get_device();
+    const int cc  = ggml_cuda_info().devices[id].cc;
+    const int nsm = ggml_cuda_info().devices[id].nsm;
+    if (mode == 0 || MMQ_FEW_NCL == 1 || !GGML_CUDA_CC_IS_NVIDIA(cc) || ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_HOPPER) {
+        return false;
+    }
+    if (mmq_few_niter(type, ncg, nmt, fp4, false, nunits) <= mmq_few_nstages(type)) {
+        return false;
+    }
+    const int64_t ntiles = (nrows_x + nmt*MMQ_FEW_NROWS - 1)/(nmt*MMQ_FEW_NROWS);
+    return mode == 2 || ntiles*MMQ_FEW_NCL <= nsm;
+}
+
 // MUL_MAT_ID: grid y is the pairs, the kernel takes the expert from the pair and does not use the channel and sample ratios.
-template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false>
+template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false, int ncl = 1>
 static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, const float * y_scale, const float * x_scale, cudaStream_t stream, const int * pairs = nullptr, const int npairs_max = 0) {
     GGML_TENSOR_BINARY_OP_LOCALS;
@@ -1357,18 +1448,35 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     const int nunits = ne00 / QK_K;
     GGML_ASSERT(nunits % mmq_few_nunits_stage(type, ncg, nmt, fp4) == 0);
 
+    if constexpr (MMQ_FEW_NCL > 1 && ncl == 1 && !has_ids && nmt == 1) {
+        if (mmq_few_use_cluster(type, ncg, nmt, fp4, nunits, ne01)) {
+            launch_mul_mat_q_few<type, ncg, nmt, has_ids, fp4, MMQ_FEW_NCL>(src0, src1, dst, src1_q, y_scale, x_scale, stream, pairs, npairs_max);
+            return;
+        }
+    }
+
     const int warp_size     = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
-    const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4);
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4>), nbytes_shared);
+    const int nbytes_shared = mmq_few_nbytes_shared(type, ncg, nmt, fp4, ncl);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_few<type, ncg, nmt, has_ids, fp4, ncl>), nbytes_shared);
 
     const bool x_is_constant = mmq_few_is_constant(src0);
 
     const int  nrows_blk = (mmq_few_ksplit(has_ids, nunits) ? 1 : MMQ_FEW_NWARPS)*nmt*MMQ_FEW_NROWS;
-    const dim3 block_nums((ne01 + nrows_blk - 1) / nrows_blk, has_ids ? npairs_max : ne12, ne13);
-    const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
-    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, mmq_few_nbytes_shared_used(type, ncg, nmt, fp4, has_ids, nunits), stream);
+    const dim3 block_nums(ncl*((ne01 + nrows_blk - 1) / nrows_blk), has_ids ? npairs_max : ne12, ne13);
+    const dim3 block_dims(warp_size, MMQ_FEW_NWARPS/ncl, 1);
+    const ggml_cuda_kernel_launch_params params(block_nums, block_dims, mmq_few_nbytes_shared_used(type, ncg, nmt, fp4, has_ids, nunits, ncl), stream);
     const size_t ts_dst = ggml_type_size(dst->type);
-    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4>, params,
+#if !defined(GGML_USE_HIP)
+    if constexpr (ncl > 1) {
+        mmq_few_launch_cluster(mul_mat_q_few<type, ncg, nmt, has_ids, fp4, ncl>, params, ncl,
+            (const char *) src0->data, src1_q, y_scale, x_scale, dst->data,
+            nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/ts_dst),
+            (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/ts_dst),
+            (int) (ne13/ne03), (int64_t) nb03, (int) (nb3/ts_dst), x_is_constant, pairs, dst->type);
+        return;
+    }
+#endif // !defined(GGML_USE_HIP)
+    ggml_cuda_kernel_launch(mul_mat_q_few<type, ncg, nmt, has_ids, fp4, ncl>, params,
         (const char *) src0->data, src1_q, y_scale, x_scale, dst->data,
         nunits, (int) ne01, (int) ne1, (int64_t) nb01, (int) (nb1/ts_dst),
         (int) (ne12/ne02), (int64_t) nb02, (int) (nb2/ts_dst),
