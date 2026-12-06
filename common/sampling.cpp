@@ -16,6 +16,130 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define COMMON_SAMPLING_X86_AVX2_DISPATCH 1
+#endif
+
+static inline void top_k_heap_sift_down(llama_token_data * heap, int k, int idx) {
+    const llama_token_data val = heap[idx];
+    while (true) {
+        const int left = 2 * idx + 1;
+        if (left >= k) {
+            break;
+        }
+        int smallest = left;
+        const int right = left + 1;
+        if (right < k && heap[left].logit > heap[right].logit) {
+            smallest = right;
+        }
+        if (!(val.logit > heap[smallest].logit)) {
+            break;
+        }
+        heap[idx] = heap[smallest];
+        idx = smallest;
+    }
+    heap[idx] = val;
+}
+
+static inline bool top_k_is_banned(const std::vector<llama_token> & ban, llama_token tid) {
+    if (ban.empty()) {
+        return false;
+    }
+    return std::binary_search(ban.begin(), ban.end(), tid);
+}
+
+#if defined(COMMON_SAMPLING_X86_AVX2_DISPATCH)
+__attribute__((target("avx2")))
+static void select_top_k_logits_avx2_tail(
+        const float * logits, int n_vocab, int k, llama_token i,
+        const std::vector<llama_token> & ban, llama_token_data * heap) {
+    float thresh = heap[0].logit;
+    __m256 vthresh = _mm256_set1_ps(thresh);
+    for (; i + 8 <= n_vocab; i += 8) {
+        const __m256 v = _mm256_loadu_ps(logits + i);
+        int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, vthresh, _CMP_GT_OQ));
+        if (__builtin_expect(mask != 0, 0)) {
+            while (mask != 0) {
+                const int bit = __builtin_ctz(mask);
+                mask &= mask - 1;
+                const llama_token tid = i + bit;
+                const float val = logits[tid];
+                if (val > thresh && !top_k_is_banned(ban, tid)) {
+                    heap[0] = llama_token_data{tid, val, 0.0f};
+                    top_k_heap_sift_down(heap, k, 0);
+                    thresh = heap[0].logit;
+                    vthresh = _mm256_set1_ps(thresh);
+                }
+            }
+        }
+    }
+    for (; i < n_vocab; ++i) {
+        const float val = logits[i];
+        if (__builtin_expect(val > thresh, 0)) {
+            if (!top_k_is_banned(ban, i)) {
+                heap[0] = llama_token_data{i, val, 0.0f};
+                top_k_heap_sift_down(heap, k, 0);
+                thresh = heap[0].logit;
+            }
+        }
+    }
+}
+#endif
+
+static bool select_top_k_logits(
+        const float * logits, int n_vocab, int k,
+        const std::vector<llama_token> & ban, std::vector<llama_token_data> & out) {
+    if (k <= 0 || k >= n_vocab) {
+        return false;
+    }
+
+    out.resize(k);
+    int filled = 0;
+    llama_token i = 0;
+    while (filled < k && i < n_vocab) {
+        if (!top_k_is_banned(ban, i)) {
+            const float val = logits[i];
+            if (std::isnan(val)) {
+                return false;
+            }
+            out[filled++] = llama_token_data{i, val, 0.0f};
+        }
+        ++i;
+    }
+    if (filled < k) {
+        return false;
+    }
+
+    static const auto comp = [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit;
+    };
+
+    llama_token_data * heap = out.data();
+    std::make_heap(heap, heap + k, comp);
+
+#if defined(COMMON_SAMPLING_X86_AVX2_DISPATCH)
+    static const bool has_avx2 = __builtin_cpu_supports("avx2");
+    if (has_avx2) {
+        select_top_k_logits_avx2_tail(logits, n_vocab, k, i, ban, heap);
+    } else
+#endif
+    {
+        float thresh = heap[0].logit;
+        for (; i < n_vocab; ++i) {
+            const float val = logits[i];
+            if (val > thresh && !top_k_is_banned(ban, i)) {
+                heap[0] = llama_token_data{i, val, 0.0f};
+                top_k_heap_sift_down(heap, k, 0);
+                thresh = heap[0].logit;
+            }
+        }
+    }
+
+    std::sort_heap(heap, heap + k, comp);
+    return true;
+}
+
 // the ring buffer works similarly to std::deque, but with a fixed capacity
 // TODO: deduplicate with llama-impl.h
 template<typename T>
@@ -125,13 +249,17 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
+    // >0 when top_k <= 128 is the first active logit-modifying sampler in chain
+    int32_t direct_top_k = 0;
+    std::vector<llama_token> direct_top_k_ban;
+
     void reset() {
         prev.clear();
 
         llama_sampler_reset(chain);
     }
 
-    void set_logits(struct llama_context * ctx, int idx) {
+    void set_logits(struct llama_context * ctx, int idx, bool allow_direct_top_k = false) {
         const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
         const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
@@ -156,6 +284,11 @@ struct common_sampler {
         } else {
             const auto * logits = llama_get_logits_ith(ctx, idx);
             GGML_ASSERT(logits != nullptr);
+            if (allow_direct_top_k && direct_top_k > 0 && llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL &&
+                    select_top_k_logits(logits, n_vocab, direct_top_k, direct_top_k_ban, cur)) {
+                cur_p = { cur.data(), cur.size(), -1, true };
+                return;
+            }
             cur.resize(n_vocab);
             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
                 cur[token_id] = llama_token_data{token_id, logits[token_id], 0.0f};
@@ -335,9 +468,8 @@ struct common_sampler * common_sampler_init(
     }
 
     // logit bias: user biases + model suppress tokens (-INFINITY)
+    std::vector<llama_logit_bias> merged = params.logit_bias;
     {
-        std::vector<llama_logit_bias> merged = params.logit_bias;
-
         int32_t n_suppress = 0;
         const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
         for (int32_t i = 0; i < n_suppress; ++i) {
@@ -439,16 +571,89 @@ struct common_sampler * common_sampler_init(
         params.backend_sampling = false;
     }
 
+    int32_t direct_top_k = 0;
+    std::vector<llama_token> direct_top_k_ban;
+    if (params.mirostat == 0) {
+        bool can_direct = true;
+        if (!merged.empty()) {
+            if (merged.size() > 64) {
+                can_direct = false;
+            } else {
+                direct_top_k_ban.reserve(merged.size());
+                for (const auto & b : merged) {
+                    if (b.bias != -INFINITY) {
+                        can_direct = false;
+                        break;
+                    }
+                    direct_top_k_ban.push_back(b.token);
+                }
+                if (can_direct) {
+                    std::sort(direct_top_k_ban.begin(), direct_top_k_ban.end());
+                    direct_top_k_ban.erase(std::unique(direct_top_k_ban.begin(), direct_top_k_ban.end()), direct_top_k_ban.end());
+                }
+            }
+        }
+        if (can_direct) {
+            for (const auto & cnstr : params.samplers) {
+                if (cnstr == COMMON_SAMPLER_TYPE_TOP_K) {
+                    if (params.top_k > 0 && params.top_k <= 128) {
+                        direct_top_k = params.top_k;
+                    }
+                    break;
+                }
+                bool is_noop = false;
+                switch (cnstr) {
+                    case COMMON_SAMPLER_TYPE_PENALTIES:
+                        is_noop = params.penalty_last_n == 0 ||
+                            (params.penalty_repeat == 1.0f && params.penalty_freq == 0.0f && params.penalty_present == 0.0f);
+                        break;
+                    case COMMON_SAMPLER_TYPE_DRY:
+                        is_noop = params.dry_multiplier == 0.0f;
+                        break;
+                    case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                        is_noop = params.top_n_sigma <= 0.0f;
+                        break;
+                    case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                        is_noop = params.typ_p >= 1.0f;
+                        break;
+                    case COMMON_SAMPLER_TYPE_TOP_P:
+                        is_noop = params.top_p >= 1.0f;
+                        break;
+                    case COMMON_SAMPLER_TYPE_MIN_P:
+                        is_noop = params.min_p <= 0.0f;
+                        break;
+                    case COMMON_SAMPLER_TYPE_XTC:
+                        is_noop = params.xtc_probability <= 0.0f || params.xtc_threshold > 0.5f;
+                        break;
+                    case COMMON_SAMPLER_TYPE_TEMPERATURE:
+                        is_noop = params.temp == 1.0f && params.dynatemp_range == 0.0f;
+                        break;
+                    default:
+                        is_noop = false;
+                        break;
+                }
+                if (!is_noop) {
+                    break;
+                }
+            }
+        }
+        if (direct_top_k == 0) {
+            direct_top_k_ban.clear();
+        }
+    }
+
     auto * result = new common_sampler {
-        /* .params  = */ params,
-        /* .grmr    = */ grmr,
-        /* .rbudget = */ rbudget,
-        /* .chain   = */ chain,
-        /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
-        /* .cur     = */ {},
-        /* .cur_p   = */ {},
+        /* .params           = */ params,
+        /* .grmr             = */ grmr,
+        /* .rbudget          = */ rbudget,
+        /* .chain            = */ chain,
+        /* .prev             = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+        /* .cur              = */ {},
+        /* .cur_p            = */ {},
         // mix it, the chain and the draft are seeded from this one too
-        /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .rng              = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
+        /* .direct_top_k     = */ direct_top_k,
+        /* .direct_top_k_ban = */ std::move(direct_top_k_ban),
     };
 
     return result;
@@ -525,14 +730,16 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
 
 struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
     return new common_sampler {
-        /* .params  = */ gsmpl->params,
-        /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
-        /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
-        /* .chain   = */ llama_sampler_clone(gsmpl->chain),
-        /* .prev    = */ gsmpl->prev,
-        /* .cur     = */ gsmpl->cur,
-        /* .cur_p   = */ gsmpl->cur_p,
-        /* .rng     = */ gsmpl->rng,
+        /* .params           = */ gsmpl->params,
+        /* .grmr             = */ llama_sampler_clone(gsmpl->grmr),
+        /* .rbudget          = */ llama_sampler_clone(gsmpl->rbudget),
+        /* .chain            = */ llama_sampler_clone(gsmpl->chain),
+        /* .prev             = */ gsmpl->prev,
+        /* .cur              = */ gsmpl->cur,
+        /* .cur_p            = */ gsmpl->cur_p,
+        /* .rng              = */ gsmpl->rng,
+        /* .direct_top_k     = */ gsmpl->direct_top_k,
+        /* .direct_top_k_ban = */ gsmpl->direct_top_k_ban,
     };
 }
 
@@ -548,13 +755,15 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     llama_sampler_copy(src->rbudget, dst->rbudget);
     llama_sampler_copy(src->chain,   dst->chain);
 
-    dst->params     = src->params;
-    dst->prev       = src->prev;
-    dst->cur        = src->cur;
-    dst->cur_p      = src->cur_p;
-    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
-    dst->rng        = src->rng;
-    dst->t_total_us = src->t_total_us;
+    dst->params           = src->params;
+    dst->prev             = src->prev;
+    dst->cur              = src->cur;
+    dst->cur_p            = src->cur_p;
+    dst->cur_p.data       = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    dst->rng              = src->rng;
+    dst->direct_top_k     = src->direct_top_k;
+    dst->direct_top_k_ban = src->direct_top_k_ban;
+    dst->t_total_us       = src->t_total_us;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -624,7 +833,12 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
 
-    gsmpl->set_logits(ctx, idx);
+    const bool allow_direct_top_k =
+        gsmpl->direct_top_k > 0 &&
+        !(grammar_first && grammar_should_apply(gsmpl)) &&
+        (!rbudget || common_reasoning_budget_get_state(rbudget) != REASONING_BUDGET_FORCING);
+
+    gsmpl->set_logits(ctx, idx, allow_direct_top_k);
 
     // Check if a backend sampler has already sampled a token in which case we
     // return that token id directly.
