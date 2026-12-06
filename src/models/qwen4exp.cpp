@@ -1755,6 +1755,15 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             out = scratch_emb.data();
         }
 
+        // the rows are scattered over a table far larger than the caches, so all of them are requested before the first is read
+        for (size_t k = 0; k < idx.size(); ++k) {
+            const char * row = ple_base + idx[k] * row_bytes;
+            for (int64_t b = 0; b < row_bytes; b += 64) {
+                __builtin_prefetch(row + b);
+            }
+            __builtin_prefetch(row + row_bytes - 1);
+        }
+
         for (size_t k = 0; k < idx.size(); ++k) {
             const int64_t r = idx[k];
             float * dst_row = out + k * (size_t) head_dim;
