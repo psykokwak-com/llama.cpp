@@ -1221,6 +1221,17 @@ struct ggml_cuda_h2d_staging {
         gate_deferred = false;
     }
 
+    // the chunks whose queued copies are not launched yet, their events are recorded after the launch
+    std::vector<int> unrecorded;
+
+    void record_unrecorded(cudaStream_t stream) {
+        for (int c : unrecorded) {
+            CUDA_CHECK(cudaEventRecord(events[c], stream));
+            event_recorded[c] = true;
+        }
+        unrecorded.clear();
+    }
+
     void flush() {
         if (n_pending == 0) {
             return;
@@ -1231,6 +1242,7 @@ struct ggml_cuda_h2d_staging {
         CUDA_CHECK(cudaGetLastError());
         n_pending   = 0;
         max_pending = 0;
+        record_unrecorded(pending_stream);
     }
 
     ~ggml_cuda_h2d_staging() {
@@ -1367,10 +1379,14 @@ struct ggml_cuda_h2d_staging {
         }
         const size_t aligned = (size + 15) & ~size_t(15);
         if (offset + aligned > GGML_CUDA_H2D_STAGING_CHUNK) {
-            flush();
-            if (offset > 0) {
-                CUDA_CHECK(cudaEventRecord(events[chunk], stream));
-                event_recorded[chunk] = true;
+            if (n_pending > 0 && gate_deferred && (int) unrecorded.size() + 2 < GGML_CUDA_H2D_STAGING_NCHUNKS) {
+                unrecorded.push_back(chunk);
+            } else {
+                flush();
+                if (offset > 0) {
+                    CUDA_CHECK(cudaEventRecord(events[chunk], stream));
+                    event_recorded[chunk] = true;
+                }
             }
             chunk  = (chunk + 1) % GGML_CUDA_H2D_STAGING_NCHUNKS;
             offset = 0;
@@ -2924,12 +2940,13 @@ static bool ggml_backend_cuda_gate_open(ggml_backend_t backend) {
 static void ggml_backend_cuda_synchronize(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
-    ggml_cuda_h2d_flush(cuda_ctx);
-
+    // the stream waits for the gate, so the queued work cannot finish before it opens
     ggml_cuda_h2d_staging * staging = ggml_cuda_find_h2d_staging(cuda_ctx);
     if (staging != nullptr && staging->gate_armed) {
         return;
     }
+
+    ggml_cuda_h2d_flush(cuda_ctx);
 
     ggml_cuda_internal_async_serve(*cuda_ctx);
 
@@ -3601,6 +3618,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     // [TAG_CONVERT_SCRATCH]
     cuda_ctx->convert_scratch_clear();
 
+    if (prologue) {
+        ggml_cuda_get_h2d_staging(cuda_ctx)->record_unrecorded(cuda_ctx->stream());
+    }
+
     return GGML_STATUS_SUCCESS;
 }
 
@@ -3615,7 +3636,7 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *)backend->context;
 
     if (ggml_backend_is_cuda(backend)) {
-        ggml_cuda_h2d_flush(cuda_ctx);
+        // the queued copies and a deferred gate may run after the wait, it only delays them
         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), (cudaEvent_t)event->context, 0));
     } else {
 #if 0
