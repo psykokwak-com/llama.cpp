@@ -1190,6 +1190,10 @@ ggml_backend_buffer_type_t llama_model_loader::lazy_read::buft() {
 }
 
 bool llama_model_loader::lazy_read::add(const std::string & name, const ggml_tensor * t, const llama_tensor_weight * w) {
+    if (w) {
+        random_ranges[w->idx].emplace_back(w->offs, w->offs + ggml_nbytes(t));
+    }
+
     if (mode == LLAMA_LAZY_MODE_OFF) {
         return false;
     }
@@ -1617,7 +1621,7 @@ void llama_model_loader::init_mappings(bool prefetch, llama_mlocks * mlock_mmaps
             const size_t prefetch_size = prefetch && use_mmap ? -1 : 0;
 
             std::unique_ptr<llama_mmap> mapping = std::make_unique<llama_mmap>(file.get(), prefetch_size, is_numa,
-                    lazy.for_file(idx));
+                    lazy.for_file(idx), lazy.random_for_file(idx));
             mmaps_used.emplace_back(mapping->size(), 0);
             if (mlock_mmaps) {
                 std::unique_ptr<llama_mlock> mlock_mmap(new llama_mlock());

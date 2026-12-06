@@ -118,11 +118,19 @@ struct llama_model_loader {
             return res;
         }
 
+        const llama_mmap::ranges & random_for_file(uint32_t idx) const {
+            static const llama_mmap::ranges none;
+
+            const auto it = random_ranges.find(idx);
+            return it == random_ranges.end() ? none : it->second;
+        }
+
         // lazy tensors are gathered on the host, so no offload setting applies to them
         static ggml_backend_buffer_type_t buft();
 
     private:
         std::map<uint32_t, llama_mmap::ranges> ranges;
+        std::map<uint32_t, llama_mmap::ranges> random_ranges;
         std::set<std::string>                  tensors;
     } lazy;
 
