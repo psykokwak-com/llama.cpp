@@ -1,6 +1,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "fusion.cuh"
+#include "argmax.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -2420,7 +2421,38 @@ static int ggml_cuda_try_fuse_sigmoid_dot_mul(ggml_backend_cuda_context * cuda_c
     return 2;
 }
 
+// independent single-row argmaxes, e.g. one per sampled output row, run as one batched launch
+static int ggml_cuda_try_fuse_argmax_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * node = cgraph->nodes[i];
+    if (!ggml_cuda_argmax_rows_supported(node)) {
+        return 0;
+    }
+
+    ggml_tensor * dsts[GGML_CUDA_ARGMAX_ROWS_MAX];
+    int n    = 0;
+    int last = i;
+    for (int j = i; j < cgraph->n_nodes && n < GGML_CUDA_ARGMAX_ROWS_MAX; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_cuda_argmax_rows_supported(t) && t->src[0]->ne[0] == node->src[0]->ne[0]) {
+            dsts[n++] = t;
+            last      = j;
+        } else if (!ggml_cuda_is_view_or_noop(t)) {
+            break;
+        }
+    }
+    if (n < 2) {
+        return 0;
+    }
+
+    ggml_cuda_argmax_rows(*cuda_ctx, dsts, n);
+    return last - i;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (int n = ggml_cuda_try_fuse_argmax_rows(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
         return n;
     }

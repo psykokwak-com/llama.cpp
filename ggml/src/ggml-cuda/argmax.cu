@@ -76,17 +76,37 @@ static __device__ __forceinline__ void argmax_update(float & maxval, int & argma
     }
 }
 
+struct argmax_rows_strided {
+    const float * x;
+    int32_t     * dst;
+    int64_t       ncols;
+
+    __device__ const float * src_row(const int64_t row) const { return x + row * ncols; }
+    __device__ int32_t     * dst_row(const int64_t row) const { return dst + row; }
+};
+
+struct argmax_rows_list {
+    const float * x[GGML_CUDA_ARGMAX_ROWS_MAX];
+    int32_t     * dst[GGML_CUDA_ARGMAX_ROWS_MAX];
+
+    __device__ const float * src_row(const int64_t row) const { return x[row]; }
+    __device__ int32_t     * dst_row(const int64_t row) const { return dst[row]; }
+};
+
+template <typename rows_t>
 static __global__ void argmax_f32_stage1(
-        const float * __restrict__ x,
-        float * __restrict__ part_val,
-        int32_t * __restrict__ part_idx,
+        const rows_t rows,
+        float * part_val,
+        int32_t * part_idx,
         const int64_t ncols,
         const int blocks_per_row) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
     const int64_t row = blockIdx.y;
     const int blk     = blockIdx.x;
     const int tid     = threadIdx.x;
 
-    const float * rowx   = x + row * ncols;
+    const float * rowx   = rows.src_row(row);
     const int64_t stride = (int64_t) blocks_per_row * blockDim.x;
 
     float maxval = -INFINITY;
@@ -146,11 +166,14 @@ static __global__ void argmax_f32_stage1(
     }
 }
 
+template <typename rows_t>
 static __global__ void argmax_f32_stage2(
-        const float * __restrict__ part_val,
-        const int32_t * __restrict__ part_idx,
-        int32_t * __restrict__ dst,
+        const rows_t rows,
+        const float * part_val,
+        const int32_t * part_idx,
         const int blocks_per_row) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
     const int64_t row = blockIdx.x;
     const int tid     = threadIdx.x;
 
@@ -189,8 +212,41 @@ static __global__ void argmax_f32_stage2(
     }
 
     if (warp_id == 0 && lane_id == 0) {
-        dst[row] = argmax >= 0 ? argmax : 0;
+        *rows.dst_row(row) = argmax >= 0 ? argmax : 0;
     }
+}
+
+template <typename rows_t>
+static void argmax_f32_two_stage(ggml_backend_cuda_context & ctx, const rows_t & rows, const int64_t ncols, const int64_t nrows) {
+    cudaStream_t stream = ctx.stream();
+
+    const int blocks_per_row = (int) std::min<int64_t>(128, (ncols + 2047) / 2048);
+    ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * blocks_per_row);
+    ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * blocks_per_row);
+
+    const dim3 grid1(blocks_per_row, (unsigned int) nrows, 1);
+    const dim3 block1(256, 1, 1);
+    ggml_cuda_kernel_launch(argmax_f32_stage1<rows_t>, {grid1, block1, 0, stream}, rows, part_val.get(), part_idx.get(), ncols, blocks_per_row);
+
+    const int block2_x = ((blocks_per_row + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
+    ggml_cuda_kernel_launch(argmax_f32_stage2<rows_t>, {dim3((unsigned int) nrows), dim3(block2_x), 0, stream}, rows, part_val.get(), part_idx.get(), blocks_per_row);
+}
+
+bool ggml_cuda_argmax_rows_supported(const ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    return dst->op == GGML_OP_ARGMAX && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32 &&
+        ggml_is_contiguous(src0) && ggml_nrows(src0) == 1 && src0->ne[0] >= 4096;
+}
+
+void ggml_cuda_argmax_rows(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
+    GGML_ASSERT(n > 0 && n <= GGML_CUDA_ARGMAX_ROWS_MAX);
+    argmax_rows_list rows = {};
+    for (int r = 0; r < n; ++r) {
+        GGML_ASSERT(ggml_cuda_argmax_rows_supported(dsts[r]) && dsts[r]->src[0]->ne[0] == dsts[0]->src[0]->ne[0]);
+        rows.x[r]   = (const float *) dsts[r]->src[0]->data;
+        rows.dst[r] = (int32_t *) dsts[r]->data;
+    }
+    argmax_f32_two_stage(ctx, rows, dsts[0]->src[0]->ne[0], n);
 }
 
 void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
@@ -211,16 +267,7 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     cudaStream_t stream = ctx.stream();
 
     if (nrows <= 16 && ne00 >= 4096) {
-        const int blocks_per_row = (int) std::min<int64_t>(128, (ne00 + 2047) / 2048);
-        ggml_cuda_pool_alloc<float>   part_val(ctx.pool(), (size_t) nrows * blocks_per_row);
-        ggml_cuda_pool_alloc<int32_t> part_idx(ctx.pool(), (size_t) nrows * blocks_per_row);
-
-        const dim3 grid1(blocks_per_row, (unsigned int) nrows, 1);
-        const dim3 block1(256, 1, 1);
-        argmax_f32_stage1<<<grid1, block1, 0, stream>>>(src0_d, part_val.get(), part_idx.get(), ne00, blocks_per_row);
-
-        const int block2_x = ((blocks_per_row + WARP_SIZE - 1) / WARP_SIZE) * WARP_SIZE;
-        argmax_f32_stage2<<<(unsigned int) nrows, block2_x, 0, stream>>>(part_val.get(), part_idx.get(), dst_d, blocks_per_row);
+        argmax_f32_two_stage(ctx, argmax_rows_strided{src0_d, dst_d, ne00}, ne00, nrows);
         return;
     }
 
