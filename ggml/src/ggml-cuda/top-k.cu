@@ -214,9 +214,12 @@ static __global__ void top_k_radix_select(
     }
 }
 
-static __global__ void top_k_iota_kernel(int * __restrict__ dst, int ncols, int64_t nrows) {
+static __global__ void top_k_iota_kernel(int * dst_ptr, int ncols, int64_t nrows) {
+    int * GGML_CUDA_RESTRICT dst = dst_ptr;
+    ggml_cuda_pdl_lc();
     const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     const int64_t total = (int64_t) ncols * nrows;
+    ggml_cuda_pdl_sync();
     if (idx < total) {
         dst[idx] = (int) (idx % ncols);
     }
@@ -267,6 +270,26 @@ static __device__ __forceinline__ void warp_topk_merge(uint64_t & my_val, uint64
     }
 }
 
+// pairwise tree over the warps of a block, leaving the block's top k in warp 0
+template <int NWARPS>
+static __device__ __forceinline__ void warp_topk_reduce_block(uint64_t & my_val, int k, int lane, int warp) {
+    __shared__ uint64_t s_val[NWARPS][32];
+    if (lane >= k) {
+        my_val = 0ULL;
+    }
+#pragma unroll
+    for (int stride = 1; stride < NWARPS; stride <<= 1) {
+        if (warp % (2 * stride) == stride) {
+            s_val[warp][lane] = my_val;
+        }
+        __syncthreads();
+        if (warp % (2 * stride) == 0) {
+            warp_topk_merge(my_val, s_val[warp + stride][lane], k, lane);
+        }
+        __syncthreads();
+    }
+}
+
 template <int NWARPS>
 static __global__ void top_k_small_stage1(
         const float * __restrict__ src,
@@ -285,51 +308,61 @@ static __global__ void top_k_small_stage1(
     const int64_t col_begin    = (int64_t) row_block * cols_per_blk;
     const int64_t col_end      = min(col_begin + cols_per_blk, (int64_t) ncols);
 
-    uint64_t my_val = 0ULL;
-
     const bool aligned4 = (((uintptr_t) row_src) & 15u) == 0;
     const int64_t vec_end = aligned4 ? (col_begin + ((col_end - col_begin) & ~3LL)) : col_begin;
+
+    // seeding the warp with the lane maxima puts its k-th best near the final threshold before the
+    // merge pass, so almost every merge is rejected by one vote instead of running a bitonic sort
+    uint64_t lane_max = 0ULL;
+    auto keep_max = [&](const uint64_t p) {
+        lane_max = p > lane_max ? p : lane_max;
+    };
+    for (int64_t c0 = col_begin + warp * 128 + lane * 4; c0 < vec_end; c0 += BLOCK_SIZE * 4) {
+        const float4 v4 = *(const float4 *) (row_src + c0);
+        keep_max(top_k_pack(v4.x, (int) (c0 + 0)));
+        keep_max(top_k_pack(v4.y, (int) (c0 + 1)));
+        keep_max(top_k_pack(v4.z, (int) (c0 + 2)));
+        keep_max(top_k_pack(v4.w, (int) (c0 + 3)));
+    }
+    for (int64_t col = vec_end + warp * 32 + lane; col < col_end; col += BLOCK_SIZE) {
+        keep_max(top_k_pack(row_src[col], (int) col));
+    }
+
+    uint64_t my_val = 0ULL;
+    warp_topk_merge(my_val, lane_max, k, lane);
+
+    auto unseeded = [&](const uint64_t p) {
+        return p == lane_max ? 0ULL : p;
+    };
     for (int64_t base = col_begin + warp * 128; base < vec_end; base += BLOCK_SIZE * 4) {
         const int64_t c0 = base + lane * 4;
         if (base + 127 < vec_end) {
             const float4 v4 = *(const float4 *) (row_src + c0);
-            warp_topk_merge(my_val, top_k_pack(v4.x, (int) (c0 + 0)), k, lane);
-            warp_topk_merge(my_val, top_k_pack(v4.y, (int) (c0 + 1)), k, lane);
-            warp_topk_merge(my_val, top_k_pack(v4.z, (int) (c0 + 2)), k, lane);
-            warp_topk_merge(my_val, top_k_pack(v4.w, (int) (c0 + 3)), k, lane);
+            warp_topk_merge(my_val, unseeded(top_k_pack(v4.x, (int) (c0 + 0))), k, lane);
+            warp_topk_merge(my_val, unseeded(top_k_pack(v4.y, (int) (c0 + 1))), k, lane);
+            warp_topk_merge(my_val, unseeded(top_k_pack(v4.z, (int) (c0 + 2))), k, lane);
+            warp_topk_merge(my_val, unseeded(top_k_pack(v4.w, (int) (c0 + 3))), k, lane);
         } else {
             float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             const bool valid = (c0 + 3 < vec_end);
             if (valid) {
                 v4 = *(const float4 *) (row_src + c0);
             }
-            warp_topk_merge(my_val, valid ? top_k_pack(v4.x, (int) (c0 + 0)) : 0ULL, k, lane);
-            warp_topk_merge(my_val, valid ? top_k_pack(v4.y, (int) (c0 + 1)) : 0ULL, k, lane);
-            warp_topk_merge(my_val, valid ? top_k_pack(v4.z, (int) (c0 + 2)) : 0ULL, k, lane);
-            warp_topk_merge(my_val, valid ? top_k_pack(v4.w, (int) (c0 + 3)) : 0ULL, k, lane);
+            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.x, (int) (c0 + 0))) : 0ULL, k, lane);
+            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.y, (int) (c0 + 1))) : 0ULL, k, lane);
+            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.z, (int) (c0 + 2))) : 0ULL, k, lane);
+            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.w, (int) (c0 + 3))) : 0ULL, k, lane);
         }
     }
     for (int64_t base = vec_end + warp * 32; base < col_end; base += BLOCK_SIZE) {
         const int64_t col = base + lane;
-        const uint64_t p  = col < col_end ? top_k_pack(row_src[col], (int) col) : 0ULL;
+        const uint64_t p  = col < col_end ? unseeded(top_k_pack(row_src[col], (int) col)) : 0ULL;
         warp_topk_merge(my_val, p, k, lane);
     }
 
-    __shared__ uint64_t s_val[NWARPS][32];
-    if (lane < k) {
-        s_val[warp][lane] = my_val;
-    }
-    __syncthreads();
+    warp_topk_reduce_block<NWARPS>(my_val, k, lane, warp);
 
     if (warp == 0) {
-        if (lane >= k) {
-            my_val = 0ULL;
-        }
-#pragma unroll
-        for (int w = 1; w < NWARPS; ++w) {
-            const uint64_t cand = lane < k ? s_val[w][lane] : 0ULL;
-            warp_topk_merge(my_val, cand, k, lane);
-        }
         if (lane < k) {
             const size_t out_off = ((size_t) row * blocks_per_row + row_block) * k + lane;
             tmp_packed[out_off] = my_val;
@@ -349,29 +382,24 @@ static __global__ void top_k_small_stage2(
     const int warp = tid >> 5;
 
     const uint64_t * r_packed = tmp_packed + (size_t) row * n_cand;
+
+    uint64_t lane_max = 0ULL;
+    for (int pos = warp * 32 + lane; pos < n_cand; pos += BLOCK_SIZE) {
+        const uint64_t cand = r_packed[pos];
+        lane_max = cand > lane_max ? cand : lane_max;
+    }
     uint64_t my_val = 0ULL;
+    warp_topk_merge(my_val, lane_max, k, lane);
 
     for (int base = warp * 32; base < n_cand; base += BLOCK_SIZE) {
         const int pos = base + lane;
         const uint64_t cand = pos < n_cand ? r_packed[pos] : 0ULL;
-        warp_topk_merge(my_val, cand, k, lane);
+        warp_topk_merge(my_val, cand == lane_max ? 0ULL : cand, k, lane);
     }
 
-    __shared__ uint64_t s_val[NWARPS][32];
-    if (lane < k) {
-        s_val[warp][lane] = my_val;
-    }
-    __syncthreads();
+    warp_topk_reduce_block<NWARPS>(my_val, k, lane, warp);
 
     if (warp == 0) {
-        if (lane >= k) {
-            my_val = 0ULL;
-        }
-#pragma unroll
-        for (int w = 1; w < NWARPS; ++w) {
-            const uint64_t cand = lane < k ? s_val[w][lane] : 0ULL;
-            warp_topk_merge(my_val, cand, k, lane);
-        }
         if (lane < k) {
             dst[(size_t) row * k + lane] = (int) (~(uint32_t) my_val);
         }
@@ -382,9 +410,9 @@ static void top_k_small_warp_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
     constexpr int NWARPS = 8;
-    // 32 blocks per row keeps stage2 compact (32*k <= 1024 candidates = <=4 iters) while giving
-    // 32..160 blocks across rows and long per-warp runs in stage1 for >95% fast-reject rate.
-    const int blocks_per_row = (int) std::max<int64_t>(1, std::min<int64_t>((ncols + 4095) / 4096, 32));
+    // about two blocks per SM: the seeded merges stay cheap however few columns a warp sees
+    const int64_t fill_sms = (2 * ggml_cuda_info().devices[ggml_cuda_get_device()].nsm + nrows - 1) / nrows;
+    const int blocks_per_row = (int) std::max<int64_t>(1, std::min<int64_t>((ncols + 1023) / 1024, std::max<int64_t>(32, fill_sms)));
     const int n_cand = blocks_per_row * k;
 
     ggml_cuda_pool_alloc<uint64_t> tmp_packed(pool, (size_t) nrows * n_cand);
@@ -566,7 +594,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         const int64_t total = ncols * nrows;
         const int block = 256;
         const int grid  = (int) ((total + block - 1) / block);
-        top_k_iota_kernel<<<grid, block, 0, stream>>>(dst_d, (int) ncols, nrows);
+        ggml_cuda_kernel_launch(top_k_iota_kernel, {dim3(grid), dim3(block), 0, stream}, dst_d, (int) ncols, (int64_t) nrows);
         return;
     }
 
