@@ -126,7 +126,7 @@ ggml_tensor * llama_model_dflash::build_dflash2_conv(
 
 // DFlash2 selector: top-k candidates per block position plus the pairwise
 // transition scores, packed into the nextn output slot for the CPU-side walk.
-static void build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens) {
+static bool build_dflash2_selector(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * logits_draft) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -140,18 +140,48 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     GGML_ASSERT(n_blocks > 0 && n_tokens % n_blocks == 0);
     GGML_ASSERT(res->t_logits->ne[1] == n_tokens);
     if (!tokens) {
-        return;
+        return false;
     }
 
     const int64_t tokens_per_block = n_tokens / n_blocks;
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    ggml_tensor * candidates  = ggml_top_k(ctx0, res->t_logits, top_k);
-    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_tokens);
+    // a reduced draft vocabulary is ranked on its own logits and the winners mapped through d2t;
+    // d2t is ascending, so ties break toward the lower token id exactly as on the scattered logits
+    ggml_tensor * logits      = logits_draft ? logits_draft : res->t_logits;
+    ggml_tensor * ranked      = ggml_top_k(ctx0, logits, top_k);
+    ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
-            ggml_get_rows(ctx0, logits_rows, candidates), top_k, n_tokens);
+            ggml_get_rows(ctx0, logits_rows, ranked), top_k, n_tokens);
+    ggml_tensor * candidates  = ranked;
+    if (logits_draft) {
+        ggml_tensor * d2t = ggml_cast(ctx0, model.d2t, GGML_TYPE_I32);
+        candidates = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, d2t, 1, d2t->ne[0]), ggml_reshape_1d(ctx0, ranked, top_k * n_tokens)),
+                top_k, n_tokens);
+    }
     ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+
+    const float softcap = hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f ?
+        hparams.f_final_logit_softcapping : 0.0f;
+    auto lattice_table_ok = [&](const ggml_tensor * table) {
+        return table->ne[0] == rank && (table->type == GGML_TYPE_F32 || (table->type == GGML_TYPE_Q8_0 && rank % 32 == 0));
+    };
+    if (lattice_table_ok(model.dflash_selector_next) && lattice_table_ok(model.dflash_selector_prev) &&
+            (size_t) (2 * top_k * (rank + 1)) * sizeof(float) <= 48 * 1024 && n_embd >= row_used) {
+        ggml_tensor * args[] = { candidates, unary, gate, tokens, model.dflash_selector_next, model.dflash_selector_prev };
+        ggml_tensor * packed = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, block_size, n_blocks, 1,
+                args, 6, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_lattice"));
+        const int32_t tpb = (int32_t) tokens_per_block;
+        memcpy(&packed->op_params[GGML_INTERNAL_OP_PARAMS + 0], &tpb,     sizeof(tpb));
+        memcpy(&packed->op_params[GGML_INTERNAL_OP_PARAMS + 1], &softcap, sizeof(softcap));
+        packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
+        g.cb(packed, "dflash2_lattice", -1);
+        res->t_h_nextn = packed;
+        ggml_build_forward_expand(g.gf, packed);
+        return true;
+    }
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
     // position varies fastest, sequences are the outer dimension.
@@ -219,6 +249,7 @@ static void build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     g.cb(packed, "dflash2_lattice", -1);
     res->t_h_nextn = packed;
     ggml_build_forward_expand(g.gf, packed);
+    return true;
 }
 
 llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params) : graph_base(params) {
@@ -233,5 +264,9 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
     build_logits(cur);
 
-    build_dflash2_selector(*this, model, inp_tokens);
+    // the draft batches request no outputs and the selector already holds the logits it ranks,
+    // so the full-vocabulary logits would be computed only to be discarded
+    if (build_dflash2_selector(*this, model, inp_tokens, t_logits_draft)) {
+        res->t_logits = nullptr;
+    }
 }

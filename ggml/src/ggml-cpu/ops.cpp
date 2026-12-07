@@ -12506,6 +12506,97 @@ static void ggml_compute_forward_internal_dflash2_conv(
     }
 }
 
+// one row per block position: the candidate ids, then the transition score of every (predecessor, candidate) pair
+static void ggml_compute_forward_internal_dflash2_lattice(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * cand   = dst->src[0];
+    const ggml_tensor * unary  = dst->src[1];
+    const ggml_tensor * gate   = dst->src[2];
+    const ggml_tensor * tokens = dst->src[3];
+    const ggml_tensor * next   = dst->src[4];
+    const ggml_tensor * prev   = dst->src[5];
+
+    GGML_ASSERT(cand->type == GGML_TYPE_I32 && unary->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&
+                tokens->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(cand) && ggml_is_contiguous(unary) && ggml_is_contiguous(gate) &&
+                ggml_is_contiguous(tokens) && ggml_is_contiguous(dst));
+
+    const int64_t tokens_per_block = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
+    const float   softcap          = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+
+    const int64_t top_k      = cand->ne[0];
+    const int64_t rank       = gate->ne[0];
+    const int64_t n_embd     = dst->ne[0];
+    const int64_t block_size = dst->ne[1];
+    const int64_t n_blocks   = dst->ne[2];
+
+    auto row_to_float = [rank](const ggml_tensor * table, int32_t id, float * out) {
+        const char * row = (const char *) table->data + id * table->nb[1];
+        if (table->type == GGML_TYPE_F32) {
+            memcpy(out, row, rank * sizeof(float));
+        } else {
+            ggml_get_type_traits(table->type)->to_float(row, out, rank);
+        }
+    };
+
+    const int32_t * cand_d   = (const int32_t *) cand->data;
+    const float   * unary_d  = (const float *) unary->data;
+    const float   * gate_d   = (const float *) gate->data;
+    const int32_t * tokens_d = (const int32_t *) tokens->data;
+
+    std::vector<float> succ(top_k * rank);
+    std::vector<float> cond(top_k * rank);
+
+    const int64_t n_rows = block_size * n_blocks;
+    for (int64_t row = params->ith; row < n_rows; row += params->nth) {
+        const int64_t p   = row % block_size;
+        const int64_t b   = row / block_size;
+        float       * out = (float *) dst->data + row * n_embd;
+
+        std::fill(out, out + n_embd, 0.0f);
+        if (p == 0) {
+            continue;
+        }
+
+        const int64_t   t      = b * tokens_per_block + p;
+        const int32_t * cand_p = cand_d + t * top_k;
+        const float   * gate_p = gate_d + t * rank;
+        const int64_t   n_pred = p == 1 ? 1 : top_k;
+
+        for (int64_t j = 0; j < top_k; ++j) {
+            row_to_float(next, cand_p[j], succ.data() + j * rank);
+        }
+        for (int64_t i = 0; i < n_pred; ++i) {
+            const int32_t id = p == 1 ? tokens_d[b * tokens_per_block] : cand_p[i - top_k];
+            float * c = cond.data() + i * rank;
+            row_to_float(prev, id, c);
+            for (int64_t r = 0; r < rank; ++r) {
+                c[r] *= gate_p[r];
+            }
+        }
+
+        for (int64_t j = 0; j < top_k; ++j) {
+            out[j] = (float) cand_p[j];
+        }
+        for (int64_t i = 0; i < top_k; ++i) {
+            const float * c = cond.data() + (n_pred == 1 ? 0 : i) * rank;
+            for (int64_t j = 0; j < top_k; ++j) {
+                const float * sj = succ.data() + j * rank;
+                float score = 0.0f;
+                for (int64_t r = 0; r < rank; ++r) {
+                    score += sj[r] * c[r];
+                }
+                score += unary_d[t * top_k + j];
+                if (softcap > 0.0f) {
+                    score = tanhf(score * (1.0f / softcap)) * softcap;
+                }
+                out[top_k + i * top_k + j] = score;
+            }
+        }
+    }
+}
+
 typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
 
 static const struct {
@@ -12515,6 +12606,7 @@ static const struct {
     { "ggml_internal_saxpy",        ggml_compute_forward_internal_saxpy        },
     { "ggml_internal_top_k_rows",   ggml_compute_forward_top_k_rows            },
     { "ggml_internal_dflash2_conv", ggml_compute_forward_internal_dflash2_conv },
+    { "ggml_internal_dflash2_lattice", ggml_compute_forward_internal_dflash2_lattice },
 };
 
 static ggml_internal_op_fun ggml_internal_op_find(const char * id) {

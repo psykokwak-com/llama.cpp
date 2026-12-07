@@ -3635,6 +3635,71 @@ struct test_internal_dflash2_conv : public test_case {
     }
 };
 
+struct test_internal_dflash2_lattice : public test_case {
+    const ggml_type table_type;
+    const int64_t   top_k;
+    const int64_t   rank;
+    const int64_t   tokens_per_block;
+    const int64_t   block_size;
+    const int64_t   n_blocks;
+    const float     softcap;
+    const int64_t   n_vocab;
+
+    static constexpr int64_t n_embd = 512;
+
+    std::string vars() override { return VARS_TO_STR7(table_type, top_k, rank, tokens_per_block, block_size, n_blocks, softcap); }
+
+    test_internal_dflash2_lattice(ggml_type table_type = GGML_TYPE_Q8_0, int64_t top_k = 16, int64_t rank = 256,
+            int64_t tokens_per_block = 5, int64_t block_size = 5, int64_t n_blocks = 1, float softcap = 0.0f,
+            int64_t n_vocab = 4096)
+        : table_type(table_type), top_k(top_k), rank(rank), tokens_per_block(tokens_per_block),
+          block_size(block_size), n_blocks(n_blocks), softcap(softcap), n_vocab(n_vocab) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_tokens = tokens_per_block * n_blocks;
+
+        ggml_tensor * cand   = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, top_k, n_tokens);
+        ggml_tensor * unary  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, top_k, n_tokens);
+        ggml_tensor * gate   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, rank, n_tokens);
+        ggml_tensor * tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+        ggml_tensor * next   = ggml_new_tensor_2d(ctx, table_type, rank, n_vocab);
+        ggml_tensor * prev   = ggml_new_tensor_2d(ctx, table_type, rank, n_vocab);
+        ggml_set_name(cand,   "cand");
+        ggml_set_name(unary,  "unary");
+        ggml_set_name(gate,   "gate");
+        ggml_set_name(tokens, "tokens");
+        ggml_set_name(next,   "next");
+        ggml_set_name(prev,   "prev");
+
+        ggml_tensor * args[] = { cand, unary, gate, tokens, next, prev };
+        ggml_tensor * out = ggml_custom_4d(ctx, GGML_TYPE_F32, n_embd, block_size, n_blocks, 1, args, 6, nullptr,
+                GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_lattice"));
+        const int32_t tpb = (int32_t) tokens_per_block;
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS + 0], &tpb,     sizeof(tpb));
+        memcpy(&out->op_params[GGML_INTERNAL_OP_PARAMS + 1], &softcap, sizeof(softcap));
+        ggml_set_name(out, "out");
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::random_device rd;
+        std::default_random_engine rng(rd());
+        std::uniform_int_distribution<int32_t> dist(0, n_vocab - 1);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> ids(ggml_nelements(t));
+                for (auto & id : ids) {
+                    id = dist(rng);
+                }
+                ggml_backend_tensor_set(t, ids.data(), 0, ids.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_SOLVE_TRI
 struct test_solve_tri : public test_case {
     const ggml_type              type;
@@ -5159,6 +5224,10 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_internal_saxpy());
     test_cases.emplace_back(new test_internal_saxpy({ 1000, 3, 1, 1 }, -0.5f));
     test_cases.emplace_back(new test_internal_dflash2_conv(2048, 5, 1, 2, 16, 0));
+    test_cases.emplace_back(new test_internal_dflash2_lattice(GGML_TYPE_Q8_0, 16, 256, 5, 5, 1, 0.0f));
+    test_cases.emplace_back(new test_internal_dflash2_lattice(GGML_TYPE_F32,  16, 256, 5, 5, 1, 0.0f));
+    test_cases.emplace_back(new test_internal_dflash2_lattice(GGML_TYPE_Q8_0,  8, 128, 8, 5, 2, 30.0f));
+    test_cases.emplace_back(new test_internal_dflash2_lattice(GGML_TYPE_Q8_0,  4,  64, 8, 8, 3, 0.0f));
     test_cases.emplace_back(new test_internal_dflash2_conv(2048, 5, 1, 2, 16, 1));
     test_cases.emplace_back(new test_internal_dflash2_conv(2048, 1, 1, 2, 16, 0));
     test_cases.emplace_back(new test_internal_dflash2_conv(2048, 4, 2, 2, 16, 1));
@@ -5240,6 +5309,13 @@ void add_perf_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     }
     test_cases.emplace_back(new test_get_rows(GGML_TYPE_F32, 1, 256, 8, 2048, 1, false));
 
+    for (int k : { 4, 8, 16 }) {
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {248320, 5, 1, 1}, k));
+        test_cases.emplace_back(new test_top_k(GGML_TYPE_F32, {49152, 5, 1, 1}, k));
+    }
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 1, 1, 1}));
+    test_cases.emplace_back(new test_internal_dflash2_lattice(GGML_TYPE_Q8_0, 16, 256, 5, 5, 1, 0.0f, 248320));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {248320, 5, 1, 1}));
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

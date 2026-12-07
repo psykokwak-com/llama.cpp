@@ -1715,6 +1715,9 @@ struct llama_model_dflash : public llama_model_base {
         llm_graph_input_attn_kv      * inp_attn      = nullptr;
         llm_graph_input_attn_kv_iswa * inp_attn_iswa = nullptr;
 
+        // the logits over the reduced draft vocabulary, before d2t scatters them to the target vocabulary
+        ggml_tensor * t_logits_draft = nullptr;
+
         graph_base(const llm_graph_params & params);
 
         ggml_tensor * build_inject();
