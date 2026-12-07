@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "common-launch.cuh"
 #include "common-fastdiv.cuh"
 #include "common-float.cuh"
 #include "common-math.cuh"
@@ -100,7 +101,10 @@ static __global__ void dequantize_block_q8_0_f16(const void * __restrict__ vx, h
 }
 
 template<typename dst_t>
-static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t * __restrict__ yy, int nb32) {
+static __global__ void dequantize_block_q4_0(const void * vx_ptr, dst_t * yy_ptr, int nb32) {
+    const void * GGML_CUDA_RESTRICT vx = vx_ptr;
+    dst_t * GGML_CUDA_RESTRICT yy = yy_ptr;
+    ggml_cuda_pdl_lc();
 
     const int64_t i = blockIdx.x;
 
@@ -112,6 +116,7 @@ static __global__ void dequantize_block_q4_0(const void * __restrict__ vx, dst_t
     if (ib >= nb32) {
         return;
     }
+    ggml_cuda_pdl_sync();
 
     dst_t * y = yy + 256*i + 32*ir + 4*il;
 
@@ -418,7 +423,7 @@ template<typename dst_t>
 static void dequantize_row_q4_0_cuda(const void * vx, dst_t * y, const int64_t k, cudaStream_t stream) {
     const int nb32 = k / 32;
     const int nb = (k + 255) / 256;
-    dequantize_block_q4_0<<<nb, 32, 0, stream>>>(vx, y, nb32);
+    ggml_cuda_kernel_launch(dequantize_block_q4_0<dst_t>, {dim3(nb), dim3(32), 0, stream}, vx, y, nb32);
 }
 
 // Per-stream 64 KiB deduplication bitmap (covers up to 524,288 KV rows) for sparse Q4_0 row dequantization.

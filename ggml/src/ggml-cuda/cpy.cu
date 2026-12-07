@@ -389,8 +389,12 @@ static void ggml_cpy_f32_iq4_nl_cuda(
 }
 
 template <typename T>
-static __global__ void cpy_rows(const char * __restrict__ src, char * __restrict__ dst, const int64_t w, const int64_t n,
+static __global__ void cpy_rows(const char * src_ptr, char * dst_ptr, const int64_t w, const int64_t n,
         const int64_t spitch, const int64_t dpitch) {
+    const char * GGML_CUDA_RESTRICT src = src_ptr;
+    char * GGML_CUDA_RESTRICT dst = dst_ptr;
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
     for (int64_t i = blockIdx.x*(int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x*blockDim.x) {
         const int64_t r = i / w;
         const int64_t c = i - r*w;
@@ -403,7 +407,7 @@ static void cpy_rows_cuda(char * dst, size_t dpitch, const char * src, size_t sp
     const int64_t w  = width/sizeof(T);
     const int64_t n  = w*height;
     const int64_t nb = std::min<int64_t>((n + 255)/256, 4096);
-    cpy_rows<T><<<nb, 256, 0, stream>>>(src, dst, w, n, spitch, dpitch);
+    ggml_cuda_kernel_launch(cpy_rows<T>, {dim3(nb), dim3(256), 0, stream}, src, dst, w, n, (int64_t) spitch, (int64_t) dpitch);
 }
 
 void ggml_cuda_memcpy_2d_d2d(char * dst, size_t dpitch, const char * src, size_t spitch, size_t width, size_t height, cudaStream_t stream) {
@@ -689,6 +693,8 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
             ggml_cpy_scalar_cuda<float, int32_t>
                 (src0_ddc, src1_ddc, ne, ne00, ne01, ne02, nb00, nb01, nb02, nb03, ne10, ne11, ne12, nb10, nb11, nb12, nb13, main_stream);
         }
+    } else if (src0->type == GGML_TYPE_I64 && src1->type == GGML_TYPE_I32 && contiguous_srcs) {
+        ggml_cpy_scalar_contiguous_cuda<int64_t, int32_t>(src0_ddc, src1_ddc, ne, main_stream);
     } else if (src0->type == GGML_TYPE_I32 && src1->type == GGML_TYPE_F32) {
         if (contiguous_srcs) {
             ggml_cpy_scalar_contiguous_cuda<int32_t, float>

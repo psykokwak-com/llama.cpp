@@ -8,9 +8,9 @@ typedef void (*set_rows_kernel_t)(const char * src, char * dst);
 
 // Generic quantized set_rows kernel template
 template <typename src_t, typename idx_t, typename block_type, int qk, void (*quantize_func)(const float *, block_type *)>
-static __global__ void k_set_rows_quant(const src_t * __restrict__ src0,
-                                        const idx_t * __restrict__ src1,
-                                        block_type * __restrict__ dst,
+static __global__ void k_set_rows_quant(const src_t * src0_ptr,
+                                        const idx_t * src1_ptr,
+                                        block_type * dst_ptr,
                                         const int64_t ne_total,
                                         const int64_t ne10,
                                         const int64_t ne11,
@@ -30,6 +30,9 @@ static __global__ void k_set_rows_quant(const src_t * __restrict__ src0,
                                         const uint3   ne02,
                                         const uint3   ne11_fd,
                                         const uint3   ne12_fd) {
+    const src_t * GGML_CUDA_RESTRICT src0 = src0_ptr;
+    const idx_t * GGML_CUDA_RESTRICT src1 = src1_ptr;
+    block_type * GGML_CUDA_RESTRICT dst = dst_ptr;
     const int64_t i = int64_t(blockDim.x) * blockIdx.x + threadIdx.x;
 
     if (i >= ne_total) {
@@ -117,7 +120,7 @@ static void set_rows_cuda_quant(
         const uint3 ne11_fd = init_fastdiv_values((uint32_t) ne11);
         const uint3 ne12_fd = init_fastdiv_values((uint32_t) ne12);
 
-        k_set_rows_quant<src_t, idx_t, block_type, qk, quantize_func><<<grid_size, block_size, 0, stream>>>(
+        ggml_cuda_kernel_launch(k_set_rows_quant<src_t, idx_t, block_type, qk, quantize_func>, {dim3(grid_size), dim3(block_size), 0, stream},
             src0_d, src1_d, dst_d, ne_total, ne10, ne11, ne12, ne13, s01, s02, s03, s10, s11, s12, s1, s2, s3, ne00_fd,
             ne01_fd, ne02_fd, ne11_fd, ne12_fd);
     }
