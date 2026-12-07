@@ -1201,6 +1201,8 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+static int64_t g_sync_ret_us = 0;
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
@@ -1211,6 +1213,7 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+    g_sync_ret_us = ggml_time_us();
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -5793,21 +5796,24 @@ void llama_opt_epoch(
         callback_eval);
 }
 
-static struct {
-    int64_t calls = 0, cold = 0, n = 0, n_ok = 0, us_tok = 0, us_inp = 0, us_open = 0;
-    void commit(bool ok, int64_t tok, int64_t inp, int64_t open) {
+struct gate_stats_t {
+    const char * name;
+    int64_t calls = 0, cold = 0, n = 0, n_ok = 0, us_tok = 0, us_inp = 0, us_open = 0, us_entry = 0, us_opened = 0;
+    void commit(bool ok, int64_t tok, int64_t inp, int64_t open, int64_t entry, int64_t opened) {
         static const bool on = getenv("LLAMA_GATE_STATS") != nullptr;
         if (!on) {
             return;
         }
-        n++; n_ok += ok; us_tok += tok; us_inp += inp; us_open += open;
-        if (n == 512) {
-            LLAMA_LOG_WARN("gate_stats: calls=%lld cold=%lld commits=%lld ok=%lld | set_tokens=%.1fus token_inputs=%.1fus open=%.1fus\n",
-                (long long) calls, (long long) cold, (long long) n, (long long) n_ok, us_tok / 512.0, us_inp / 512.0, us_open / 512.0);
-            calls = cold = n = n_ok = us_tok = us_inp = us_open = 0;
+        n++; n_ok += ok; us_tok += tok; us_inp += inp; us_open += open; us_entry += entry; us_opened += opened;
+        if (n == 256) {
+            LLAMA_LOG_WARN("gate_stats[%s]: calls=%lld cold=%lld commits=%lld ok=%lld | sync>entry=%.1fus set_tokens=%.1fus token_inputs=%.1fus open=%.1fus sync>opened=%.1fus\n", name,
+                (long long) calls, (long long) cold, (long long) n, (long long) n_ok, us_entry / 256.0, us_tok / 256.0, us_inp / 256.0, us_open / 256.0, us_opened / 256.0);
+            calls = cold = n = n_ok = us_tok = us_inp = us_open = us_entry = us_opened = 0;
         }
     }
-} g_gate_stats;
+};
+static gate_stats_t g_gate_stats_tgt { "tgt" };
+static gate_stats_t g_gate_stats_dft { "dft" };
 
 int llama_context::process_gated(const llama_batch_ext & batch_inp, bool repos) {
     GGML_ASSERT(!gate_queued);
@@ -5831,10 +5837,10 @@ int llama_context::process_gated(const llama_batch_ext & batch_inp, bool repos) 
         gate_disabled = gate_backend == nullptr || gate_arm_fn == nullptr || gate_open_fn == nullptr;
     }
 
-    g_gate_stats.calls++;
+    (repos ? g_gate_stats_dft : g_gate_stats_tgt).calls++;
     // a backend graph that is not warm yet (captured and replayed) is declined by the backend, which costs the drafts
     if (gate_n_warm < 1 || gate_n_tokens != batch_inp.tokens.size()) {
-        g_gate_stats.cold++;
+        (repos ? g_gate_stats_dft : g_gate_stats_tgt).cold++;
         return -100;
     }
 
@@ -5882,6 +5888,7 @@ int llama_context::process_gated(const llama_batch_ext & batch_inp, bool repos) 
 }
 
 int llama_context::process_commit(const llama_batch_ext * batch_inp) {
+    const int64_t t_entry_us = ggml_time_us();
     GGML_ASSERT(gate_queued);
     gate_queued = false;
 
@@ -5914,7 +5921,10 @@ int llama_context::process_commit(const llama_batch_ext * batch_inp) {
         ok = gate_open_fn(gate_backend) && ok;
         gate_armed = false;
     }
-    g_gate_stats.commit(ok, t1_us - t0_us, t2_us - t1_us, ggml_time_us() - t2_us);
+    {
+        const int64_t t3_us = ggml_time_us();
+        (gate_repos ? g_gate_stats_dft : g_gate_stats_tgt).commit(ok, t1_us - t0_us, t2_us - t1_us, t3_us - t2_us, t_entry_us - g_sync_ret_us, t3_us - g_sync_ret_us);
+    }
 
     if (!ok && gate_repos) {
         synchronize();
