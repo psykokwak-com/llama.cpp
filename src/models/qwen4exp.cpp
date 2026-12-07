@@ -1725,10 +1725,20 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
 
         static std::once_flag populate_once;
         std::call_once(populate_once, [ple] {
-            const char * env = getenv("LLAMA_PLE_POPULATE");
-            if ((!env || atoi(env) != 0) && ple->buffer && ggml_backend_buffer_is_host(ple->buffer)) {
-                llama_populate_resident_async(ple->data, ggml_nbytes(ple));
+            if (!ple->buffer || !ggml_backend_buffer_is_host(ple->buffer)) {
+                return;
             }
+            const char * env  = getenv("LLAMA_PLE_POPULATE");
+            const int    mode = env ? atoi(env) : -1;
+            if (mode == 0) {
+                return;
+            }
+            const uint64_t avail = llama_mem_available();
+            const bool read_missing = mode == 2 || (mode < 0 && avail >= ggml_nbytes(ple) + (8ull << 30));
+            LLAMA_LOG_INFO("%s: PLE table %.1f GiB, %.1f GiB available, %s\n", __func__,
+                    ggml_nbytes(ple) / 1073741824.0, avail / 1073741824.0,
+                    read_missing ? "reading it into memory in the background" : "mapping the pages already cached");
+            llama_populate_resident_async(ple->data, ggml_nbytes(ple), read_missing);
         });
 
         const bool prefetch = model.can_prefetch.count(ple);

@@ -1091,7 +1091,27 @@ const bool llama_mlock::SUPPORTED = true;
 const bool llama_mlock::SUPPORTED = false;
 #endif
 
-void llama_populate_resident_async(const void * addr, size_t size) {
+uint64_t llama_mem_available() {
+#if defined(__linux__)
+    FILE * f = fopen("/proc/meminfo", "r");
+    if (!f) {
+        return 0;
+    }
+    char line[256];
+    unsigned long long kib = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "MemAvailable: %llu kB", &kib) == 1) {
+            break;
+        }
+    }
+    fclose(f);
+    return (uint64_t) kib * 1024;
+#else
+    return 0;
+#endif
+}
+
+void llama_populate_resident_async(const void * addr, size_t size, bool read_missing) {
 #if defined(__linux__)
 #ifndef MADV_POPULATE_READ
 #define MADV_POPULATE_READ 22
@@ -1103,12 +1123,30 @@ void llama_populate_resident_async(const void * addr, size_t size) {
         return;
     }
 
-    std::thread([first, last, page]() {
+    std::thread([first, last, page, read_missing]() {
         const size_t chunk = 64u << 20;
         const int64_t t0 = ggml_time_us();
         std::vector<unsigned char> vec(chunk / page);
         std::vector<bool> done((last - first + chunk - 1) / chunk, false);
         size_t n_done = 0;
+        auto is_resident = [&](uintptr_t beg, size_t len) {
+            if (mincore((void *) beg, len, vec.data()) != 0) {
+                return false;
+            }
+            const size_t npg = len / page;
+            for (size_t k = 0; k < npg; ++k) {
+                if (!(vec[k] & 1)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        auto populate = [&](uintptr_t beg, size_t len) {
+            if (read_missing) {
+                madvise((void *) beg, len, MADV_WILLNEED);
+            }
+            return madvise((void *) beg, len, MADV_POPULATE_READ) == 0;
+        };
         while (n_done < done.size() && ggml_time_us() - t0 < 3600ll*1000*1000) {
             for (size_t i = 0; i < done.size(); ++i) {
                 if (done[i]) {
@@ -1116,15 +1154,7 @@ void llama_populate_resident_async(const void * addr, size_t size) {
                 }
                 const uintptr_t beg = first + i*chunk;
                 const size_t    len = std::min<size_t>(chunk, last - beg);
-                if (mincore((void *) beg, len, vec.data()) != 0) {
-                    continue;
-                }
-                const size_t npg = len / page;
-                bool resident = true;
-                for (size_t k = 0; k < npg && resident; ++k) {
-                    resident = vec[k] & 1;
-                }
-                if (resident && madvise((void *) beg, len, MADV_POPULATE_READ) == 0) {
+                if ((read_missing || is_resident(beg, len)) && populate(beg, len)) {
                     done[i] = true;
                     n_done++;
                 }
@@ -1133,12 +1163,31 @@ void llama_populate_resident_async(const void * addr, size_t size) {
                 std::this_thread::sleep_for(std::chrono::seconds(2));
             }
         }
-        LLAMA_LOG_INFO("%s: mapped %zu of %zu MiB in %.1f s\n", __func__,
-                std::min<size_t>(n_done*(chunk >> 20), (last - first) >> 20), (size_t) ((last - first) >> 20), (ggml_time_us() - t0)/1e6);
+        LLAMA_LOG_INFO("%s: mapped %zu of %zu MiB in %.1f s%s\n", __func__,
+                std::min<size_t>(n_done*(chunk >> 20), (last - first) >> 20), (size_t) ((last - first) >> 20), (ggml_time_us() - t0)/1e6,
+                read_missing ? ", reading what the page cache lacks" : "");
+        if (!read_missing || n_done < done.size()) {
+            return;
+        }
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(30));
+            size_t n_again = 0;
+            for (size_t i = 0; i < done.size(); ++i) {
+                const uintptr_t beg = first + i*chunk;
+                const size_t    len = std::min<size_t>(chunk, last - beg);
+                if (!is_resident(beg, len) && populate(beg, len)) {
+                    n_again++;
+                }
+            }
+            if (n_again > 0) {
+                LLAMA_LOG_DEBUG("%s: read back %zu MiB the kernel had reclaimed\n", __func__, n_again*(chunk >> 20));
+            }
+        }
     }).detach();
 #else
     GGML_UNUSED(addr);
     GGML_UNUSED(size);
+    GGML_UNUSED(read_missing);
 #endif
 }
 
