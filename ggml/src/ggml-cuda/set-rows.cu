@@ -427,3 +427,86 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
     }
 }
+
+template <typename dst_t>
+struct set_rows_multi_args {
+    const float * src[GGML_CUDA_SET_ROWS_MULTI_MAX];
+    dst_t *       dst[GGML_CUDA_SET_ROWS_MULTI_MAX];
+};
+
+template <typename idx_t, typename dst_t>
+static __global__ void k_set_rows_multi(const set_rows_multi_args<dst_t> args, const idx_t * idx_ptr,
+        const int64_t ne00, const int64_t ne01, const int64_t s01, const int64_t s10, const int64_t s1) {
+    const idx_t * GGML_CUDA_RESTRICT idx = idx_ptr;
+    const float * GGML_CUDA_RESTRICT src = args.src[blockIdx.y];
+    dst_t       * GGML_CUDA_RESTRICT dst = args.dst[blockIdx.y];
+    ggml_cuda_pdl_lc();
+    const int64_t i = (int64_t) blockDim.x * blockIdx.x + threadIdx.x;
+    ggml_cuda_pdl_sync();
+    if (i >= ne00*ne01) {
+        return;
+    }
+    const int64_t i01 = i / ne00;
+    const int64_t i00 = i - i01*ne00;
+    dst[idx[i01*s10]*s1 + i00] = ggml_cuda_cast<dst_t>(src[i01*s01 + i00]);
+}
+
+static bool ggml_cuda_set_rows_multi_supported(const ggml_tensor * t) {
+    const ggml_tensor * src0 = t->src[0];
+    const ggml_tensor * src1 = t->src[1];
+    return t->op == GGML_OP_SET_ROWS && src0->type == GGML_TYPE_F32 &&
+        (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16) &&
+        (src1->type == GGML_TYPE_I64 || src1->type == GGML_TYPE_I32) &&
+        src0->ne[2] == 1 && src0->ne[3] == 1 && src0->nb[0] == sizeof(float) &&
+        t->nb[0] == ggml_type_size(t->type) && ggml_nrows(src1) == 1 && src1->ne[0] == src0->ne[1] &&
+        t->view_src != nullptr && t->view_offs + t->ne[0]*t->nb[0] <= (size_t) t->nb[1] &&
+        src0->ne[0]*src0->ne[1] < INT32_MAX;
+}
+
+bool ggml_cuda_set_rows_multi_compatible(const ggml_tensor * a, const ggml_tensor * b) {
+    if (!ggml_cuda_set_rows_multi_supported(a) || !ggml_cuda_set_rows_multi_supported(b)) {
+        return false;
+    }
+    const size_t row_bytes = a->ne[0]*a->nb[0];
+    const size_t lo = std::min(a->view_offs, b->view_offs);
+    const size_t hi = std::max(a->view_offs, b->view_offs);
+    return a->src[1] == b->src[1] && a->type == b->type && a->view_src == b->view_src && a->nb[1] == b->nb[1] &&
+        a->ne[0] == b->ne[0] && a->ne[1] == b->ne[1] && ggml_are_same_shape(a->src[0], b->src[0]) &&
+        a->src[0]->nb[1] == b->src[0]->nb[1] && hi - lo >= row_bytes;
+}
+
+template <typename idx_t, typename dst_t>
+static void set_rows_multi_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
+    const ggml_tensor * src0 = dsts[0]->src[0];
+    const ggml_tensor * src1 = dsts[0]->src[1];
+    set_rows_multi_args<dst_t> args = {};
+    for (int r = 0; r < n; ++r) {
+        args.src[r] = (const float *) dsts[r]->src[0]->data;
+        args.dst[r] = (dst_t *) dsts[r]->data;
+    }
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const dim3 grid((unsigned int) ((ne00*ne01 + CUDA_SET_ROWS_BLOCK_SIZE - 1) / CUDA_SET_ROWS_BLOCK_SIZE), (unsigned int) n);
+    ggml_cuda_kernel_launch(k_set_rows_multi<idx_t, dst_t>, {grid, dim3(CUDA_SET_ROWS_BLOCK_SIZE), 0, ctx.stream()},
+        args, (const idx_t *) src1->data, ne00, ne01, (int64_t) (src0->nb[1]/sizeof(float)),
+        (int64_t) (src1->nb[0]/sizeof(idx_t)), (int64_t) (dsts[0]->nb[1]/sizeof(dst_t)));
+}
+
+template <typename idx_t>
+static void set_rows_multi_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
+    switch (dsts[0]->type) {
+        case GGML_TYPE_F32:  set_rows_multi_cuda<idx_t, float>(ctx, dsts, n);         break;
+        case GGML_TYPE_F16:  set_rows_multi_cuda<idx_t, half>(ctx, dsts, n);          break;
+        case GGML_TYPE_BF16: set_rows_multi_cuda<idx_t, nv_bfloat16>(ctx, dsts, n);   break;
+        default: GGML_ABORT("unsupported type %s", ggml_type_name(dsts[0]->type));
+    }
+}
+
+void ggml_cuda_set_rows_multi(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
+    GGML_ASSERT(n > 0 && n <= GGML_CUDA_SET_ROWS_MULTI_MAX);
+    if (dsts[0]->src[1]->type == GGML_TYPE_I64) {
+        set_rows_multi_cuda<int64_t>(ctx, dsts, n);
+    } else {
+        set_rows_multi_cuda<int32_t>(ctx, dsts, n);
+    }
+}

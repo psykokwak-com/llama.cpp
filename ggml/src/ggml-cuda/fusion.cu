@@ -2,6 +2,8 @@
 #include "common-context.cuh"
 #include "fusion.cuh"
 #include "argmax.cuh"
+#include "top-k.cuh"
+#include "set-rows.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
@@ -2448,9 +2450,119 @@ static int ggml_cuda_try_fuse_argmax_rows(ggml_backend_cuda_context * cuda_ctx, 
     return last - i;
 }
 
+static bool ggml_cuda_top_k_rows_can_hoist(const ggml_cgraph * cgraph, int i, int j) {
+    const ggml_tensor * t = cgraph->nodes[j];
+    for (int x = i + 1; x < j; ++x) {
+        const ggml_tensor * m = cgraph->nodes[x];
+        if (ggml_cuda_is_view_or_noop(m) || (m->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (ggml_cuda_tensors_overlap(m, t->src[0]) || ggml_cuda_tensors_overlap(m, t)) {
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (m->src[s] && ggml_cuda_tensors_overlap(m->src[s], t)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+static bool ggml_cuda_in_concurrent_region(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node) {
+    for (const auto & [fork, event] : cuda_ctx->stream_context().concurrent_events) {
+        if (fork == node || event.join_node == node || event.stream_mapping.count(node)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int ggml_cuda_try_fuse_top_k_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_TOP_K_ROWS"); return env != nullptr && atoi(env) != 0; }();
+    ggml_tensor * node = cgraph->nodes[i];
+    if (disabled || !ggml_cuda_top_k_rows_supported(node) || ggml_cuda_in_concurrent_region(cuda_ctx, node)) {
+        return 0;
+    }
+
+    ggml_tensor * dsts[GGML_CUDA_TOP_K_ROWS_MAX];
+    int n = 0;
+    dsts[n++] = node;
+    const int j_end = std::min(cgraph->n_nodes, i + 64);
+    for (int j = i + 1; j < j_end && n < GGML_CUDA_TOP_K_ROWS_MAX; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_cuda_in_concurrent_region(cuda_ctx, t)) {
+            break;
+        }
+        if (ggml_cuda_top_k_rows_supported(t) && (t->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                t->src[0]->ne[0] == node->src[0]->ne[0] && t->ne[0] == node->ne[0] &&
+                !cuda_ctx->is_hoisted(t) && ggml_cuda_top_k_rows_can_hoist(cgraph, i, j)) {
+            dsts[n++] = t;
+        }
+    }
+    if (n < 2) {
+        return 0;
+    }
+
+    ggml_cuda_top_k_rows(*cuda_ctx, dsts, n);
+    for (int r = 0; r < n; ++r) {
+        cuda_ctx->hoisted_nodes.push_back(dsts[r]);
+        cuda_ctx->src1_cache.invalidate_if_written(dsts[r]);
+    }
+    return 0;
+}
+
+static int ggml_cuda_try_fuse_set_rows_multi(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_SET_ROWS_MULTI"); return env != nullptr && atoi(env) != 0; }();
+    ggml_tensor * node = cgraph->nodes[i];
+    if (disabled || node->op != GGML_OP_SET_ROWS || ggml_cuda_in_concurrent_region(cuda_ctx, node)) {
+        return 0;
+    }
+
+    ggml_tensor * dsts[GGML_CUDA_SET_ROWS_MULTI_MAX];
+    int n    = 0;
+    int last = i;
+    dsts[n++] = node;
+    for (int j = i + 1; j < cgraph->n_nodes && n < GGML_CUDA_SET_ROWS_MULTI_MAX; ++j) {
+        ggml_tensor * t = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(t)) {
+            continue;
+        }
+        if (t->op != GGML_OP_SET_ROWS || (t->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || cuda_ctx->is_hoisted(t) ||
+                ggml_cuda_in_concurrent_region(cuda_ctx, t)) {
+            break;
+        }
+        bool ok = !ggml_cuda_tensors_overlap(t, t->src[1]);
+        for (int r = 0; r < n && ok; ++r) {
+            ok = ggml_cuda_set_rows_multi_compatible(dsts[r], t) && !ggml_cuda_tensors_overlap(dsts[r], t->src[0]) &&
+                !ggml_cuda_tensors_overlap(t, dsts[r]->src[0]) && !ggml_cuda_tensors_overlap(dsts[r], dsts[r]->src[1]);
+        }
+        if (!ok) {
+            break;
+        }
+        dsts[n++] = t;
+        last      = j;
+    }
+    if (n < 2) {
+        return 0;
+    }
+
+    ggml_cuda_set_rows_multi(*cuda_ctx, dsts, n);
+    return last - i;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_argmax_rows(cuda_ctx, cgraph, i)) {
         return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_set_rows_multi(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    ggml_cuda_try_fuse_top_k_rows(cuda_ctx, cgraph, i);
+    if (cuda_ctx->is_hoisted(cgraph->nodes[i])) {
+        return 0;
     }
 
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {

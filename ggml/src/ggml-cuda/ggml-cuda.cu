@@ -3325,6 +3325,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             static const bool src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_REUSE");
             ggml_cuda_src1_cache & src1_cache = cuda_ctx->src1_cache;
             src1_cache.release();
+            cuda_ctx->hoisted_nodes.clear();
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
@@ -3369,7 +3370,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 prev_i = i;
 
-                if (ggml_cuda_is_view_or_noop(node)) {
+                if (ggml_cuda_is_view_or_noop(node) || cuda_ctx->is_hoisted(node)) {
                     continue;
                 }
 
@@ -3408,6 +3409,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 }
 
                 src1_cache.enabled = false;
+                if (nodes_to_skip == 0 && cuda_ctx->is_hoisted(node)) {
+                    continue;
+                }
                 for (int k = i; k <= i + nodes_to_skip && src1_cache.src1; ++k) {
                     if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
                         src1_cache.invalidate_if_written(cgraph->nodes[k]);

@@ -290,11 +290,31 @@ static __device__ __forceinline__ void warp_topk_reduce_block(uint64_t & my_val,
     }
 }
 
-template <int NWARPS>
+struct top_k_rows_strided {
+    const float * src;
+    int *         dst;
+    int64_t       ncols;
+    int           k;
+
+    __device__ const float * src_row(const int row) const { return src + (size_t) row * ncols; }
+    __device__ int *         dst_row(const int row) const { return dst + (size_t) row * k; }
+};
+
+struct top_k_rows_list {
+    const float * src[GGML_CUDA_TOP_K_ROWS_MAX];
+    int *         dst[GGML_CUDA_TOP_K_ROWS_MAX];
+
+    __device__ const float * src_row(const int row) const { return src[row]; }
+    __device__ int *         dst_row(const int row) const { return dst[row]; }
+};
+
+template <int NWARPS, typename rows_t>
 static __global__ void top_k_small_stage1(
-        const float * __restrict__ src,
-        uint64_t * __restrict__ tmp_packed,
+        const rows_t rows,
+        uint64_t * tmp_packed_ptr,
         int ncols, int k, int blocks_per_row) {
+    uint64_t * GGML_CUDA_RESTRICT tmp_packed = tmp_packed_ptr;
+    ggml_cuda_pdl_lc();
     constexpr int BLOCK_SIZE = NWARPS * 32;
     const int row       = blockIdx.y;
     const int row_block = blockIdx.x;
@@ -302,7 +322,8 @@ static __global__ void top_k_small_stage1(
     const int lane      = tid & 31;
     const int warp      = tid >> 5;
 
-    const float * row_src = src + (size_t) row * ncols;
+    const float * GGML_CUDA_RESTRICT row_src = rows.src_row(row);
+    ggml_cuda_pdl_sync();
     // Align chunk boundaries to 4 floats for vectorized float4 loads.
     const int64_t cols_per_blk = (((int64_t) ncols + blocks_per_row - 1) / blocks_per_row + 3) & ~3LL;
     const int64_t col_begin    = (int64_t) row_block * cols_per_blk;
@@ -370,18 +391,20 @@ static __global__ void top_k_small_stage1(
     }
 }
 
-template <int NWARPS>
+template <int NWARPS, typename rows_t>
 static __global__ void top_k_small_stage2(
-        const uint64_t * __restrict__ tmp_packed,
-        int * __restrict__ dst,
+        const uint64_t * tmp_packed_ptr,
+        const rows_t rows,
         int n_cand, int k) {
+    ggml_cuda_pdl_lc();
     constexpr int BLOCK_SIZE = NWARPS * 32;
     const int row  = blockIdx.x;
     const int tid  = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
 
-    const uint64_t * r_packed = tmp_packed + (size_t) row * n_cand;
+    const uint64_t * GGML_CUDA_RESTRICT r_packed = tmp_packed_ptr + (size_t) row * n_cand;
+    ggml_cuda_pdl_sync();
 
     uint64_t lane_max = 0ULL;
     for (int pos = warp * 32 + lane; pos < n_cand; pos += BLOCK_SIZE) {
@@ -401,14 +424,15 @@ static __global__ void top_k_small_stage2(
 
     if (warp == 0) {
         if (lane < k) {
-            dst[(size_t) row * k + lane] = (int) (~(uint32_t) my_val);
+            rows.dst_row(row)[lane] = (int) (~(uint32_t) my_val);
         }
     }
 }
 
+template <typename rows_t>
 static void top_k_small_warp_cuda(
         ggml_cuda_pool & pool,
-        const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+        const rows_t & rows, int ncols, int64_t nrows, int k, cudaStream_t stream) {
     constexpr int NWARPS = 8;
     // about two blocks per SM: the seeded merges stay cheap however few columns a warp sees
     const int64_t fill_sms = (2 * ggml_cuda_info().devices[ggml_cuda_get_device()].nsm + nrows - 1) / nrows;
@@ -418,10 +442,10 @@ static void top_k_small_warp_cuda(
     ggml_cuda_pool_alloc<uint64_t> tmp_packed(pool, (size_t) nrows * n_cand);
 
     const dim3 grid1(blocks_per_row, (unsigned int) nrows, 1);
-    top_k_small_stage1<NWARPS><<<grid1, NWARPS * 32, 0, stream>>>(
-        src, tmp_packed.get(), ncols, k, blocks_per_row);
-    top_k_small_stage2<NWARPS><<<(unsigned int) nrows, NWARPS * 32, 0, stream>>>(
-        tmp_packed.get(), dst, n_cand, k);
+    ggml_cuda_kernel_launch(top_k_small_stage1<NWARPS, rows_t>, {grid1, dim3(NWARPS * 32), 0, stream},
+        rows, tmp_packed.get(), ncols, k, blocks_per_row);
+    ggml_cuda_kernel_launch(top_k_small_stage2<NWARPS, rows_t>, {dim3((unsigned int) nrows), dim3(NWARPS * 32), 0, stream},
+        (const uint64_t *) tmp_packed.get(), rows, n_cand, k);
 }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
@@ -571,6 +595,36 @@ static void top_k_argsort_cuda(
     }
 }
 
+bool ggml_cuda_top_k_rows_supported(const ggml_tensor * dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    const ggml_tensor * src0 = dst->src[0];
+    return dst->op == GGML_OP_TOP_K && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(dst) && ggml_nrows(src0) == 1 &&
+        src0->ne[0] > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_ARGSORT && dst->ne[0] <= 32 && dst->ne[0] < src0->ne[0];
+#else
+    GGML_UNUSED(dst);
+    return false;
+#endif
+}
+
+void ggml_cuda_top_k_rows(ggml_backend_cuda_context & ctx, ggml_tensor * const * dsts, const int n) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    GGML_ASSERT(n > 0 && n <= GGML_CUDA_TOP_K_ROWS_MAX);
+    const int64_t ncols = dsts[0]->src[0]->ne[0];
+    const int64_t k     = dsts[0]->ne[0];
+    top_k_rows_list rows = {};
+    for (int r = 0; r < n; ++r) {
+        GGML_ASSERT(ggml_cuda_top_k_rows_supported(dsts[r]) && dsts[r]->src[0]->ne[0] == ncols && dsts[r]->ne[0] == k);
+        rows.src[r] = (const float *) dsts[r]->src[0]->data;
+        rows.dst[r] = (int *) dsts[r]->data;
+    }
+    top_k_small_warp_cuda(ctx.pool(), rows, (int) ncols, n, (int) k, ctx.stream());
+#else
+    GGML_UNUSED_VARS(ctx, dsts, n);
+    GGML_ABORT("not supported");
+#endif
+}
+
 void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0   = dst->src[0];
     const float *       src0_d = (const float *) src0->data;
@@ -601,7 +655,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     // Fast 2-kernel warp top-k for small k on large rows (e.g. vocab sampling top-20 on 248k logits).
     if (k <= 32 && ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_ARGSORT && nrows <= 16) {
-        top_k_small_warp_cuda(pool, src0_d, dst_d, (int) ncols, nrows, (int) k, stream);
+        top_k_small_warp_cuda(pool, top_k_rows_strided{src0_d, dst_d, ncols, (int) k}, (int) ncols, nrows, (int) k, stream);
         return;
     }
 #endif
