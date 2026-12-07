@@ -35,7 +35,7 @@ PY
     -d '{"model":"q","messages":[{"role":"user","content":"Write a complete Python implementation of a B+ tree with insert, delete, range query, and split/merge."}],"max_tokens":1000,"temperature":0.0}' >/dev/null
   curl -s -m 90 http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/json" \
     -d '{"model":"q","messages":[{"role":"user","content":"Write a thorough step-by-step derivation of the prime number theorem."}],"max_tokens":600,"temperature":1.0,"top_p":0.95,"top_k":20,"seed":42}' >/dev/null
-  SPID=$(ss -tlnp 2>/dev/null | awk '/:8080 / {match($0, /pid=([0-9]+)/, m); if (m[1]) print m[1]}' | head -n 1)
+  SPID=$(ss -tlnp 2>/dev/null | grep ':8080 ' | grep -oP 'pid=\K[0-9]+' | head -n 1)
   [ -n "$SPID" ] && kill -TERM "$SPID"
 ) &
 DRV=$!
