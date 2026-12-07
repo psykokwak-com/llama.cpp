@@ -9,7 +9,10 @@ rm -f "${REP}.nsys-rep" "${REP}.sqlite"
 sudo sh -c "echo 3 > /proc/sys/vm/drop_caches"
 (
   for _ in $(seq 1 180); do curl -sf http://127.0.0.1:8080/health >/dev/null && break; sleep 1; done
-  sudo sh -c "echo 3 > /proc/sys/vm/drop_caches && echo 1 > /proc/sys/vm/compact_memory"
+  python3 -I -c 'import os, sys
+for p in sys.argv[1:]:
+    fd = os.open(p, os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "${MODEL}" "${DRAFT}"
+  sudo sh -c "echo 1 > /proc/sys/vm/compact_memory"
   python3 - "$ENGRAM" << "PY"
 import os, sys, time
 from concurrent.futures import ThreadPoolExecutor

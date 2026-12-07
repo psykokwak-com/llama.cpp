@@ -60,8 +60,11 @@ for _ in $(seq 1 180); do
 done
 [ "$ok" -eq 1 ] || { echo "[hc] HEALTH TIMEOUT"; tail -n 25 "$LOG"; exit 1; }
 
-# Drop stale page cache (build artifacts, leftover GGUF pages) and compact memory before warming engram
-sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches && echo 1 > /proc/sys/vm/compact_memory'
+# Evict only the loaded weight files and compact; dropping all caches would unmap the server's populated engram pages
+python3 -I -c 'import os, sys
+for p in sys.argv[1:]:
+    fd = os.open(p, os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$MODEL" "$DRAFT"
+sudo sh -c 'echo 1 > /proc/sys/vm/compact_memory'
 echo "=== POST-DROP/COMPACT MEMORY [$TAG] ==="
 free -m
 
