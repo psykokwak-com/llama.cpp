@@ -260,9 +260,33 @@ struct ggml_cuda_concurrent_event {
 };
 
 struct ggml_cuda_stream_context {
-    std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> concurrent_events;
+    using event_map = std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event>;
+
+    std::unordered_map<const void *, event_map> per_graph;
+    const void * active_key = nullptr;
+
+    event_map & events(const void * key) {
+        active_key = key;
+        return per_graph[key];
+    }
+
+    event_map & events() {
+        return per_graph[active_key];
+    }
+
+    void erase(const void * key) {
+        per_graph.erase(key);
+        if (active_key == key) {
+            active_key = nullptr;
+        }
+    }
+
+    void reset(const void * key) {
+        active_key = key;
+        per_graph[key].clear();
+    }
 
     void reset() {
-        concurrent_events.clear();
+        reset(active_key);
     }
 };

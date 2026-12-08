@@ -2637,7 +2637,7 @@ static bool ggml_cuda_top_k_rows_can_hoist(const ggml_cgraph * cgraph, int i, in
 }
 
 static bool ggml_cuda_in_concurrent_region(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * node) {
-    for (const auto & [fork, event] : cuda_ctx->stream_context().concurrent_events) {
+    for (const auto & [fork, event] : cuda_ctx->stream_context().events()) {
         if (fork == node || event.join_node == node || event.stream_mapping.count(node)) {
             return true;
         }
@@ -2726,7 +2726,7 @@ static bool ggml_cuda_defer_moe_weighted_reduction(ggml_backend_cuda_context * c
     if (disabled || cuda_ctx->deferred_reduction.dst != nullptr || match.dst->type != GGML_TYPE_F32 || (match.dst->flags & GGML_TENSOR_FLAG_OUTPUT)) {
         return false;
     }
-    for (const auto & [fork, event] : cuda_ctx->stream_context().concurrent_events) {
+    for (const auto & [fork, event] : cuda_ctx->stream_context().events()) {
         if (event.stream_mapping.find(first) == event.stream_mapping.end()) {
             continue;
         }
@@ -2848,7 +2848,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     // a scaled matmul only takes part in the gate/up/GLU fusion, which passes its weight scale on
     const bool scaled_mm = (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && ggml_get_src_scale(node, 0);
 
-    if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
+    if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().events().empty() &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
         const int outputs[] = { i + 2, i + 5 };

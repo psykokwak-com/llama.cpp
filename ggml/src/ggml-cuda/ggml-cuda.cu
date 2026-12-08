@@ -912,6 +912,7 @@ ggml_cuda_graph * ggml_backend_cuda_context::cuda_graph(const void * first_node_
         next_graph_eviction_time = time_now + 5'000'000;
         for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
             if (it->first != first_node_ptr && time_now - it->second->last_used_time >= 10'000'000) {
+                stream_context().erase(it->first);
                 it = cuda_graphs.erase(it);
             } else {
                 ++it;
@@ -3459,6 +3460,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
     const bool integrated            = ggml_cuda_info().devices[cuda_ctx->device].integrated;
 
     ggml_cuda_stream_context & stream_ctx = cuda_ctx->stream_context();
+    auto & concurrent_events              = stream_ctx.events(graph_key);
     bool                         is_concurrent_event_active = false;
     ggml_cuda_concurrent_event * concurrent_event           = nullptr;
     bool                         should_launch_concurrent_events = false;
@@ -3472,8 +3474,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif // USE_CUDA_GRAPH
 
     const auto try_launch_concurrent_event = [&](const ggml_tensor * node) {
-        if (stream_ctx.concurrent_events.find(node) != stream_ctx.concurrent_events.end()) {
-            concurrent_event = &stream_ctx.concurrent_events[node];
+        if (concurrent_events.find(node) != concurrent_events.end()) {
+            concurrent_event = &concurrent_events[node];
 
             is_concurrent_event_active = true;
 
@@ -3508,9 +3510,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         if (!use_cuda_graph || cuda_graph_update_required) {
             [[maybe_unused]] int prev_i = 0;
 
-            if (stream_ctx.concurrent_events.size() > 0) {
+            if (concurrent_events.size() > 0) {
                 should_launch_concurrent_events = true;
-                for (const auto & [tensor, event] : stream_ctx.concurrent_events) {
+                for (const auto & [tensor, event] : concurrent_events) {
                     should_launch_concurrent_events = should_launch_concurrent_events && event.is_valid();
                 }
             }
@@ -3524,7 +3526,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     node_to_idx[cgraph->nodes[i]] = i;
                 }
 
-                for (auto & [fork_node, event] : stream_ctx.concurrent_events) {
+                for (auto & [fork_node, event] : concurrent_events) {
                     // Find positions of all nodes from this event in the current graph
                     std::vector<int> positions;
                     positions.reserve(event.original_order.size());
@@ -3567,7 +3569,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
             } else {
-                stream_ctx.concurrent_events.clear();
+                concurrent_events.clear();
             }
 
             static const bool src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_REUSE");
@@ -3968,7 +3970,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         }
     }
 
-    auto & events = cuda_ctx->stream_context().concurrent_events;
+    auto & events = cuda_ctx->stream_context().events();
     int region_end = -1;
 
     for (int f = 0; f + 2 < n; ++f) {
@@ -4457,9 +4459,10 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 
 #ifdef USE_CUDA_GRAPH
-    const void * graph_key = ggml_cuda_graph_get_key(cgraph);
-    const bool use_cuda_graph = ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
+    const void * graph_key = cgraph->n_nodes > 0 ? ggml_cuda_graph_get_key(cgraph) : nullptr;
+    const bool use_cuda_graph = cgraph->n_nodes > 0 && ggml_cuda_graph_set_enabled(cuda_ctx, graph_key);
 #else
+    const void * graph_key = cgraph->n_nodes > 0 ? cgraph->nodes[0] : nullptr;
     const bool use_cuda_graph = false;
     GGML_UNUSED(cuda_ctx);
     GGML_UNUSED(cgraph);
@@ -4470,7 +4473,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
     }
 
     ggml_cuda_stream_context & stream_context = cuda_ctx->stream_context();
-    stream_context.reset();
+    stream_context.reset(graph_key);
 
     if (!use_cuda_graph) {
         return;
@@ -4656,7 +4659,7 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
                     concurrent_event.original_order.push_back(cgraph->nodes[i]);
                 }
 
-                std::unordered_map<const ggml_tensor *, ggml_cuda_concurrent_event> & concurrent_events = cuda_ctx->stream_context().concurrent_events;
+                auto & concurrent_events = cuda_ctx->stream_context().events();
                 GGML_ASSERT(concurrent_events.find(root_node) == concurrent_events.end());
                 concurrent_events.emplace(root_node, std::move(concurrent_event));
                 GGML_LOG_DEBUG("Adding stream at node %s %p\n", root_node->name, root_node);
