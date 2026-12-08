@@ -3658,7 +3658,8 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
 
 // GGML_CUDA_GRAPH_OPT=2: a node whose result feeds independent chains of nodes (the fork) runs the chains on their own streams up to the
 // first node that reads all of them (the join). The chains are the connected components of the nodes in between, a tensor that some node
-// writes in place (a cache, a state) connects all nodes that touch it. Everything the region reads or writes stays allocated until the join.
+// writes in place (a cache, a state) connects all nodes that touch it, and a node that reads it depends on the nodes that wrote it. Everything
+// the region reads or writes stays allocated until the join.
 static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     const int n           = cgraph->n_nodes;
     const int max_region  = 512;
@@ -3667,6 +3668,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
     static const int  min_branch = getenv("GGML_CUDA_GRAPH_OPT_MIN_BRANCH") ? atoi(getenv("GGML_CUDA_GRAPH_OPT_MIN_BRANCH")) : 3;
     static const int  max_rows   = getenv("GGML_CUDA_GRAPH_OPT_MAX_ROWS") ? atoi(getenv("GGML_CUDA_GRAPH_OPT_MAX_ROWS")) : 64;
     static const size_t max_pinned = (getenv("GGML_CUDA_GRAPH_OPT_MAX_PIN_MB") ? atoi(getenv("GGML_CUDA_GRAPH_OPT_MAX_PIN_MB")) : 8) * size_t(1048576);
+    static const bool cache_join = !getenv("GGML_CUDA_GRAPH_OPT_CACHE_JOIN") || atoi(getenv("GGML_CUDA_GRAPH_OPT_CACHE_JOIN")) != 0;
 
     const auto is_view = [](const ggml_tensor * t) { return ggml_cuda_concurrent_event::is_view(t); };
     const auto base_of = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
@@ -3725,6 +3727,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         const uint64_t all = n_readers == 64 ? ~uint64_t(0) : (uint64_t(1) << n_readers) - 1;
 
         std::vector<uint64_t> reach(end - f, 0);
+        std::unordered_map<const ggml_tensor *, uint64_t> written_reach;
         int join = -1;
         for (int i = f + 1; i < end && join < 0; ++i) {
             const ggml_tensor * node = cgraph->nodes[i];
@@ -3734,8 +3737,17 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
                 if (it != idx.end() && it->second > f && it->second < i) {
                     r |= reach[it->second - f];
                 }
+                if (cache_join && node->src[s]) {
+                    const auto wr = written_reach.find(base_of(node->src[s]));
+                    if (wr != written_reach.end()) {
+                        r |= wr->second;
+                    }
+                }
             }
             reach[i - f] = r;
+            if (cache_join && !is_view(node) && node->view_src && written.count(node->view_src)) {
+                written_reach[node->view_src] |= r;
+            }
             if (r == all && reader[i - f] < 0 && !is_view(node)) {
                 join = i;
             }

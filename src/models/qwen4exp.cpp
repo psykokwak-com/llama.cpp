@@ -1363,6 +1363,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
         ggml_element_size(Qcur_full) * n_embd_head * 2 * n_head,
         ggml_element_size(Qcur_full) * n_embd_head);
     cb(gate, "gate_reshaped", il);
+    // ahead of the attention, so the copy can run beside it
+    ggml_build_forward_expand(gf, gate);
 
     Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
