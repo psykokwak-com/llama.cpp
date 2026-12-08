@@ -2394,6 +2394,49 @@ ggml_backend_buffer_type_t ggml_backend_cuda_host_buffer_type() {
 //    return buffer->buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 //}
 
+static const ggml_tensor * ggml_cuda_lightning_gather_src(const ggml_tensor * li) {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_LI_GATHER");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    const ggml_tensor * k  = li->src[1];
+    const ggml_tensor * gr = k->view_src;
+    if (!enabled || gr == nullptr || gr->op != GGML_OP_GET_ROWS || gr->view_src != nullptr || k->view_offs != 0 ||
+            !ggml_is_contiguous(k) || !ggml_is_contiguous(gr) || k->ne[0] != gr->ne[0] || k->ne[1] != 1 ||
+            k->ne[2] != gr->ne[1] || !ggml_cuda_lightning_indexer_gather_supported(li, gr)) {
+        return nullptr;
+    }
+    return gr;
+}
+
+static bool ggml_cuda_lightning_gather_skips(const ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * gr = cgraph->nodes[i];
+    if (gr->op != GGML_OP_GET_ROWS || (gr->flags & GGML_TENSOR_FLAG_OUTPUT) || ggml_node_get_use_count(cgraph, i) != 1) {
+        return false;
+    }
+    const ggml_tensor * cur = gr;
+    for (int k = i + 1; k < cgraph->n_nodes; ++k) {
+        const ggml_tensor * nd = cgraph->nodes[k];
+        bool uses = false;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            uses |= nd->src[s] == cur;
+        }
+        if (!uses) {
+            continue;
+        }
+        if (cur == gr) {
+            if (nd->op != GGML_OP_RESHAPE || nd->view_src != gr || (nd->flags & GGML_TENSOR_FLAG_OUTPUT) ||
+                    ggml_node_get_use_count(cgraph, k) != 1) {
+                return false;
+            }
+            cur = nd;
+            continue;
+        }
+        return nd->op == GGML_OP_LIGHTNING_INDEXER && nd->src[1] == cur && ggml_cuda_lightning_gather_src(nd) == gr;
+    }
+    return false;
+}
+
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
     switch (dst->op) {
         case GGML_OP_ARGMAX:
@@ -2740,7 +2783,11 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
             ggml_cuda_op_sleep(ctx, dst);
             break;
         case GGML_OP_LIGHTNING_INDEXER:
-            ggml_cuda_lightning_indexer(ctx, dst);
+            if (const ggml_tensor * gr = ggml_cuda_lightning_gather_src(dst)) {
+                ggml_cuda_lightning_indexer_gather(ctx, dst, gr);
+            } else {
+                ggml_cuda_lightning_indexer(ctx, dst);
+            }
             break;
         case GGML_OP_TOP_K_MASK:
             ggml_cuda_op_top_k_mask(ctx, dst);
@@ -3578,7 +3625,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     continue;
                 }
 
-                if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_cuda_lightning_gather_skips(cgraph, i)) {
                     record_inner(i, i);
                     continue;
                 }
@@ -3890,6 +3937,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
     static const size_t max_pinned = (getenv("GGML_CUDA_GRAPH_OPT_MAX_PIN_MB") ? atoi(getenv("GGML_CUDA_GRAPH_OPT_MAX_PIN_MB")) : 8) * size_t(1048576);
     static const bool cache_join = !getenv("GGML_CUDA_GRAPH_OPT_CACHE_JOIN") || atoi(getenv("GGML_CUDA_GRAPH_OPT_CACHE_JOIN")) != 0;
     static const bool inner_split = !getenv("GGML_CUDA_GRAPH_OPT_INNER") || atoi(getenv("GGML_CUDA_GRAPH_OPT_INNER")) != 0;
+    static const bool sink_join   = !getenv("GGML_CUDA_GRAPH_OPT_SINK_JOIN") || atoi(getenv("GGML_CUDA_GRAPH_OPT_SINK_JOIN")) != 0;
 
     const auto is_view = [](const ggml_tensor * t) { return ggml_cuda_concurrent_event::is_view(t); };
     const auto base_of = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
@@ -3971,6 +4019,23 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             }
             if (r == all && reader[i - f] < 0 && !is_view(node)) {
                 join = i;
+            }
+        }
+        // a reader whose chain only writes caches that no later node reads never meets the others: the rest join
+        // without it, and the join waits for its stream too
+        if (join < 0 && sink_join) {
+            uint64_t merged = 0;
+            for (int i = f + 1; i < end; ++i) {
+                const uint64_t r = reach[i - f];
+                if (r & (r - 1)) {
+                    merged |= r;
+                }
+            }
+            for (int i = f + 1; i < end && merged != 0 && (merged & (merged - 1)) != 0; ++i) {
+                if ((reach[i - f] & merged) == merged && reader[i - f] < 0 && !is_view(cgraph->nodes[i])) {
+                    join = i;
+                    break;
+                }
             }
         }
         if (join < 0) {
@@ -4217,14 +4282,27 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             comp[r] = std::min(comp[r], n_streams - 1);
         }
 
+        // a gather that the lightning indexer reads through is never written or read, so it needs no pinning
+        std::unordered_set<const ggml_tensor *> skipped;
+        for (int r = 0; r < nr; ++r) {
+            if (ggml_cuda_lightning_gather_skips(cgraph, f + 1 + r)) {
+                skipped.insert(cgraph->nodes[f + 1 + r]);
+            }
+        }
+        const auto untouched = [&](const ggml_tensor * t) { return skipped.count(t) != 0; };
+
         // the region keeps its compute tensors allocated until the join, which must stay cheap
         size_t pinned = 0;
+        const ggml_tensor * pin_max = nullptr;
         {
             std::unordered_set<const ggml_tensor *> seen;
             const auto pin = [&](const ggml_tensor * t) {
                 const ggml_tensor * b = base_of(t);
-                if (b->buffer == nullptr && b->data == nullptr && seen.insert(b).second) {
+                if (b->buffer == nullptr && b->data == nullptr && seen.insert(b).second && !untouched(b)) {
                     pinned += ggml_nbytes(b);
+                    if (!pin_max || ggml_nbytes(b) > ggml_nbytes(pin_max)) {
+                        pin_max = b;
+                    }
                 }
             };
             for (int r = 0; r < nr; ++r) {
@@ -4239,8 +4317,9 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         }
         if (pinned > max_pinned) {
             if (debug) {
-                fprintf(stderr, "graph_opt: fork %d %s (%s) -> join %d %s: pins %.1f MiB, skipped\n", f, fork->name, ggml_op_name(fork->op),
-                        join, cgraph->nodes[join]->name, pinned/1048576.0);
+                fprintf(stderr, "graph_opt: fork %d %s (%s) -> join %d %s: pins %.1f MiB (largest %s %s [%lld,%lld]), skipped\n", f, fork->name,
+                        ggml_op_name(fork->op), join, cgraph->nodes[join]->name, pinned/1048576.0, pin_max->name, ggml_op_name(pin_max->op),
+                        (long long) pin_max->ne[0], (long long) pin_max->ne[1]);
             }
             continue;
         }
@@ -4280,6 +4359,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         ggml_tensor * join_node = cgraph->nodes[join];
         ggml_cuda_concurrent_event event(n_streams);
         event.join_node = join_node;
+        event.untouched = skipped;
         std::vector<const ggml_tensor *> last(n_streams, nullptr);
         for (int r = 0; r < nr; ++r) {
             last[order_comp[r]] = order[r];
@@ -4299,9 +4379,11 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             event.branch_last[node]    = c < n_comp && inner_bound[c] >= 0 && order_r[r] < inner_bound[c] ? bound_node[c] : last[c];
             event.original_order.push_back(node);
 
-            params->add_alloc_dep(params->user_data, node, join_node);
+            if (!untouched(base_of(node))) {
+                params->add_alloc_dep(params->user_data, node, join_node);
+            }
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                if (node->src[s]) {
+                if (node->src[s] && !untouched(base_of(node->src[s]))) {
                     params->add_alloc_dep(params->user_data, node->src[s], join_node);
                 }
             }

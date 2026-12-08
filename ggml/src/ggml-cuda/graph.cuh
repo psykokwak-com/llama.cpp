@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -98,6 +99,9 @@ struct ggml_cuda_concurrent_event {
 
     const ggml_tensor * join_node;
 
+    // nodes that no kernel writes or reads, so their memory may overlap anything
+    std::unordered_set<const ggml_tensor *> untouched;
+
     // a chain split off inside a branch: its last node records an event that the branch waits for at the inner join
     std::unordered_map<const ggml_tensor *, std::pair<int, cudaEvent_t>> inner_record;
     std::unordered_map<const ggml_tensor *, std::vector<cudaEvent_t>>    inner_wait;
@@ -128,7 +132,8 @@ struct ggml_cuda_concurrent_event {
     , join_node(other.join_node)
     , inner_record(std::move(other.inner_record))
     , inner_wait(std::move(other.inner_wait))
-    , inner_pairs(std::move(other.inner_pairs)) {
+    , inner_pairs(std::move(other.inner_pairs))
+    , untouched(std::move(other.untouched)) {
         other.fork_event = nullptr;
         other.inner_record.clear();
     }
@@ -153,7 +158,7 @@ struct ggml_cuda_concurrent_event {
 
         for (const auto & [tensor, stream] : stream_mapping) {
             // a view writes nothing
-            if (is_view(tensor)) {
+            if (is_view(tensor) || untouched.count(tensor)) {
                 continue;
             }
             const ggml_tensor * t = tensor->view_src ? tensor->view_src : tensor;
@@ -182,7 +187,7 @@ struct ggml_cuda_concurrent_event {
             const int64_t       t_end   = t_start + ggml_nbytes(t);
 
             // skip tensors that overlap with join_node's buffer
-            if (is_view(tensor)) {
+            if (is_view(tensor) || untouched.count(tensor)) {
                 continue;
             }
             if ((t_start <= join_start && join_start < t_end) || (join_start <= t_start && t_start < join_end)) {
