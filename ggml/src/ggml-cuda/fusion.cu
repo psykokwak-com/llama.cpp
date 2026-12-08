@@ -2909,6 +2909,334 @@ static int ggml_cuda_try_fuse_dflash2_conv(ggml_backend_cuda_context * cuda_ctx,
     return 3;
 }
 
+struct ggml_cuda_ple_gate_norm_match {
+    const ggml_tensor * hidden    = nullptr;
+    const ggml_tensor * w_query   = nullptr;
+    const ggml_tensor * key       = nullptr;
+    const ggml_tensor * v3        = nullptr;
+    const ggml_tensor * w_conv    = nullptr;
+    ggml_tensor       * gated     = nullptr;
+    ggml_tensor       * norm_dst  = nullptr;
+    float               eps1      = 0.0f;
+    float               scale_s   = 0.0f;
+    float               clamp_min = 0.0f;
+    float               clamp_max = 0.0f;
+    float               eps2      = 0.0f;
+};
+
+static bool ggml_cuda_match_ple_gate_norm(const ggml_cgraph * cgraph, int i, int device, ggml_cuda_ple_gate_norm_match & m) {
+    if (i + 15 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_RMS_NORM) {
+        return false;
+    }
+
+    static constexpr ggml_op ops[16] = {
+        GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL, GGML_OP_SUM_ROWS, GGML_OP_SCALE,
+        GGML_OP_UNARY, GGML_OP_UNARY, GGML_OP_CLAMP, GGML_OP_SQRT, GGML_OP_MUL,
+        GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_RMS_NORM, GGML_OP_MUL,
+    };
+    const int outs[2] = { i + 11, i + 15 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, 16, ops, outs, 2)) {
+        return false;
+    }
+
+    ggml_tensor * rms1    = cgraph->nodes[i + 0];
+    ggml_tensor * query   = cgraph->nodes[i + 1];
+    ggml_tensor * prod    = cgraph->nodes[i + 2];
+    ggml_tensor * s0      = cgraph->nodes[i + 3];
+    ggml_tensor * s       = cgraph->nodes[i + 4];
+    ggml_tensor * sgn_s   = cgraph->nodes[i + 5];
+    ggml_tensor * abs_s   = cgraph->nodes[i + 6];
+    ggml_tensor * clamped = cgraph->nodes[i + 7];
+    ggml_tensor * mag     = cgraph->nodes[i + 8];
+    ggml_tensor * mul_ss  = cgraph->nodes[i + 9];
+    ggml_tensor * gate    = cgraph->nodes[i + 10];
+    ggml_tensor * gated   = cgraph->nodes[i + 11];
+    ggml_tensor * r2d     = cgraph->nodes[i + 12];
+    ggml_tensor * r3d     = cgraph->nodes[i + 13];
+    ggml_tensor * rms2    = cgraph->nodes[i + 14];
+    ggml_tensor * mul2    = cgraph->nodes[i + 15];
+
+    if (ggml_get_unary_op(sgn_s) != GGML_UNARY_OP_SGN ||
+        ggml_get_unary_op(abs_s) != GGML_UNARY_OP_ABS ||
+        ggml_get_unary_op(gate)  != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+
+    const ggml_tensor * hidden  = rms1->src[0];
+    const ggml_tensor * w_query = query->src[0] == rms1 ? query->src[1] : (query->src[1] == rms1 ? query->src[0] : nullptr);
+    const ggml_tensor * key     = prod->src[0]  == query ? prod->src[1] : (prod->src[1]  == query ? prod->src[0] : nullptr);
+    const ggml_tensor * v3      = gated->src[0] == gate ? gated->src[1] : (gated->src[1] == gate ? gated->src[0] : nullptr);
+    const ggml_tensor * w_conv  = mul2->src[0]  == rms2 ? mul2->src[1]  : (mul2->src[1]  == rms2 ? mul2->src[0]  : nullptr);
+    if (!hidden || !w_query || !key || !v3 || !w_conv) {
+        return false;
+    }
+
+    const bool edges_ok =
+        s0->src[0]      == prod &&
+        s->src[0]       == s0 &&
+        sgn_s->src[0]   == s &&
+        abs_s->src[0]   == s &&
+        clamped->src[0] == abs_s &&
+        mag->src[0]     == clamped &&
+        ((mul_ss->src[0] == sgn_s && mul_ss->src[1] == mag) || (mul_ss->src[0] == mag && mul_ss->src[1] == sgn_s)) &&
+        gate->src[0]    == mul_ss &&
+        r2d->src[0]     == gated &&
+        r3d->src[0]     == r2d &&
+        rms2->src[0]    == r3d;
+    if (!edges_ok) {
+        return false;
+    }
+
+    float scale_s = 0.0f, bias_s = 0.0f;
+    memcpy(&scale_s, (const float *) s->op_params + 0, sizeof(float));
+    memcpy(&bias_s,  (const float *) s->op_params + 1, sizeof(float));
+    if (bias_s != 0.0f) {
+        return false;
+    }
+
+    const int64_t n_embd = hidden->ne[0];
+    const int64_t hc     = hidden->ne[1];
+    const int64_t T      = hidden->ne[2];
+    const int     nsm    = ggml_cuda_info().devices[device].nsm;
+    if (n_embd != 2048 || hc < 1 || T < 1 || hidden->ne[3] != 1 || (hc * T) / nsm >= 2) {
+        return false;
+    }
+
+    const bool types_contig_ok =
+        hidden->type == GGML_TYPE_F32 && w_query->type == GGML_TYPE_F32 && key->type == GGML_TYPE_F32 &&
+        v3->type == GGML_TYPE_F32 && w_conv->type == GGML_TYPE_F32 && gated->type == GGML_TYPE_F32 && mul2->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(hidden) && ggml_is_contiguous(w_query) && ggml_is_contiguous(key) &&
+        ggml_is_contiguous(v3) && ggml_is_contiguous(w_conv) && ggml_is_contiguous(gated) && ggml_is_contiguous(mul2);
+    if (!types_contig_ok) {
+        return false;
+    }
+
+    const bool shapes_ok =
+        w_query->ne[0] == n_embd && w_query->ne[1] == hc && w_query->ne[2] == 1 && w_query->ne[3] == 1 &&
+        w_conv->ne[0]  == n_embd && w_conv->ne[1]  == hc && w_conv->ne[2]  == 1 && w_conv->ne[3]  == 1 &&
+        ggml_are_same_shape(hidden, key) && ggml_are_same_shape(hidden, v3) &&
+        ggml_are_same_shape(hidden, gated) && ggml_are_same_shape(hidden, r3d) &&
+        ggml_are_same_shape(hidden, mul2) &&
+        gate->ne[0] == 1 && gate->ne[1] == hc && gate->ne[2] == T && gate->ne[3] == 1;
+    if (!shapes_ok) {
+        return false;
+    }
+
+    float eps1 = 0.0f, eps2 = 0.0f, clamp_min = 0.0f, clamp_max = 0.0f;
+    memcpy(&eps1,      rms1->op_params,                    sizeof(float));
+    memcpy(&eps2,      rms2->op_params,                    sizeof(float));
+    memcpy(&clamp_min, (const float *) clamped->op_params, sizeof(float));
+    memcpy(&clamp_max, (const float *) clamped->op_params + 1, sizeof(float));
+
+    m = { hidden, w_query, key, v3, w_conv, gated, mul2, eps1, scale_s, clamp_min, clamp_max, eps2 };
+    return true;
+}
+
+static int ggml_cuda_try_fuse_ple_gate_norm(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_cuda_ple_gate_norm_match m;
+    if (!ggml_cuda_match_ple_gate_norm(cgraph, i, cuda_ctx->device, m)) {
+        return 0;
+    }
+    if (ggml_cuda_tensors_overlap(m.gated, m.norm_dst) ||
+        ggml_cuda_tensors_overlap(m.gated, m.w_query) || ggml_cuda_tensors_overlap(m.gated, m.w_conv) ||
+        ggml_cuda_tensors_overlap(m.norm_dst, m.w_query) || ggml_cuda_tensors_overlap(m.norm_dst, m.w_conv)) {
+        return 0;
+    }
+    // Each thread loads its (h, t, tid) elements of hidden/key/v3 into registers before writing gated/norm_dst,
+    // so exact same-base in-place aliasing (e.g., gallocr view-parent reuse) is safe; reject partial overlap.
+    const ggml_tensor * same_layout_ins[] = { m.hidden, m.key, m.v3 };
+    for (const ggml_tensor * in : same_layout_ins) {
+        if ((m.gated->data != in->data && ggml_cuda_tensors_overlap(m.gated, in)) ||
+            (m.norm_dst->data != in->data && ggml_cuda_tensors_overlap(m.norm_dst, in))) {
+            return 0;
+        }
+    }
+    ggml_cuda_op_ple_gate_norm(*cuda_ctx, m.hidden, m.w_query, m.key, m.v3, m.w_conv, m.gated, m.norm_dst,
+        m.eps1, m.scale_s, m.clamp_min, m.clamp_max, m.eps2);
+    return 15;
+}
+
+struct ggml_cuda_ple_conv_match {
+    const ggml_tensor * state      = nullptr;
+    const ggml_tensor * x_norm     = nullptr;
+    const ggml_tensor * w          = nullptr;
+    const ggml_tensor * gated      = nullptr;
+    const ggml_tensor * hidden     = nullptr;
+    ggml_tensor       * hist_dst   = nullptr;
+    ggml_tensor       * dst        = nullptr;
+    int                 dil        = 0;
+    int                 tail_start = 0;
+};
+
+static bool ggml_cuda_match_ple_conv(const ggml_cgraph * cgraph, int i, ggml_cuda_ple_conv_match & m) {
+    if (i + 17 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_CONCAT) {
+        return false;
+    }
+
+    ggml_tensor * cols       = cgraph->nodes[i + 0];
+    ggml_tensor * tail       = cgraph->nodes[i + 1];
+    ggml_tensor * hist_all   = cgraph->nodes[i + 2];
+    ggml_tensor * hist_dst   = cgraph->nodes[i + 3];
+    ggml_tensor * cpy        = cgraph->nodes[i + 4];
+    ggml_tensor * tr         = cgraph->nodes[i + 5];
+    ggml_tensor * conv_input = cgraph->nodes[i + 6];
+    ggml_tensor * padded2    = cgraph->nodes[i + 7];
+    ggml_tensor * im         = cgraph->nodes[i + 8];
+    ggml_tensor * xr         = cgraph->nodes[i + 9];
+    ggml_tensor * y          = cgraph->nodes[i + 10];
+    ggml_tensor * yp         = cgraph->nodes[i + 11];
+    ggml_tensor * yc         = cgraph->nodes[i + 12];
+    ggml_tensor * yr         = cgraph->nodes[i + 13];
+    ggml_tensor * silu       = cgraph->nodes[i + 14];
+    ggml_tensor * sr         = cgraph->nodes[i + 15];
+    ggml_tensor * add1       = cgraph->nodes[i + 16];
+    ggml_tensor * add2       = cgraph->nodes[i + 17];
+
+    if (hist_all->op != GGML_OP_RESHAPE || hist_dst->op != GGML_OP_VIEW || hist_dst->src[0] != hist_all) {
+        return false;
+    }
+
+    const int idxs[16] = {
+        i + 0, i + 1, i + 4, i + 5, i + 6, i + 7, i + 8, i + 9,
+        i + 10, i + 11, i + 12, i + 13, i + 14, i + 15, i + 16, i + 17,
+    };
+    static constexpr ggml_op ops[16] = {
+        GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_RESHAPE,
+        GGML_OP_IM2COL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_RESHAPE,
+        GGML_OP_UNARY, GGML_OP_RESHAPE, GGML_OP_ADD, GGML_OP_ADD,
+    };
+    const int outs[2] = { i + 4, i + 17 };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 16, ops, outs, 2)) {
+        return false;
+    }
+
+    if (ggml_get_op_params_i32(cols, 0) != 1 || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+
+    const ggml_tensor * state  = cols->src[0];
+    const ggml_tensor * x_norm = cols->src[1];
+    const ggml_tensor * kshape = im->src[0];
+    const ggml_tensor * w      = y->src[0];
+    const ggml_tensor * gated  = add1->src[0] == sr   ? add1->src[1] : (add1->src[1] == sr   ? add1->src[0] : nullptr);
+    const ggml_tensor * hidden = add2->src[0] == add1 ? add2->src[1] : (add2->src[1] == add1 ? add2->src[0] : nullptr);
+    if (!state || !x_norm || !kshape || !w || !gated || !hidden) {
+        return false;
+    }
+
+    const bool edges_ok =
+        tail->src[0]       == cols &&
+        cpy->src[0]        == tail &&
+        cpy->src[1]        == hist_dst &&
+        tr->src[0]         == cols &&
+        conv_input->src[0] == tr &&
+        padded2->src[0]    == conv_input &&
+        im->src[1]         == padded2 &&
+        xr->src[0]         == im &&
+        y->src[1]          == xr &&
+        yp->src[0]         == y &&
+        yc->src[0]         == yp &&
+        yr->src[0]         == yc &&
+        silu->src[0]       == yr &&
+        sr->src[0]         == silu;
+    if (!edges_ok) {
+        return false;
+    }
+
+    const int32_t s0    = ggml_get_op_params_i32(im, 0);
+    const int32_t s1    = ggml_get_op_params_i32(im, 1);
+    const int32_t p0    = ggml_get_op_params_i32(im, 2);
+    const int32_t p1    = ggml_get_op_params_i32(im, 3);
+    const int32_t d0    = ggml_get_op_params_i32(im, 4);
+    const int32_t d1    = ggml_get_op_params_i32(im, 5);
+    const bool    is_2D = ggml_get_op_params_i32(im, 6) == 1;
+    if (is_2D || s0 != 1 || s1 != 0 || p0 != 0 || p1 != 0 || d0 <= 0 || d1 != 0 ||
+        kshape->ne[0] != 4 || kshape->ne[1] != 1) {
+        return false;
+    }
+
+    const int64_t C      = state->ne[0];
+    const int64_t n_conv = state->ne[1];
+    const int64_t n_seqs = state->ne[2];
+    const int64_t T      = x_norm->ne[1];
+    const int64_t n_dst  = hist_dst->ne[1];
+    if (C < 1 || n_seqs < 1 || T < 1 || T > 8 || n_conv != 3 * d0 || n_conv + T > 20 ||
+        state->ne[3] != 1 || x_norm->ne[0] != C || x_norm->ne[2] != n_seqs || x_norm->ne[3] != 1 ||
+        n_dst < 1 || n_dst > n_conv + T) {
+        return false;
+    }
+
+    const int64_t tail_start = n_conv + T - n_dst;
+    const bool tail_hist_ok =
+        tail->ne[0] == C && tail->ne[1] == n_dst && tail->ne[2] == n_seqs && tail->ne[3] == 1 &&
+        tail->nb[0] == sizeof(float) && tail->nb[1] == cols->nb[1] && tail->nb[2] == cols->nb[2] &&
+        tail->view_offs == (size_t) tail_start * cols->nb[1] &&
+        hist_dst->type == GGML_TYPE_F32 &&
+        hist_dst->ne[0] == C && hist_dst->ne[1] == n_dst && hist_dst->ne[2] == n_seqs && hist_dst->ne[3] == 1 &&
+        hist_dst->nb[0] == sizeof(float) && hist_dst->nb[1] == (size_t) C * sizeof(float) &&
+        (hist_dst->nb[2] % sizeof(float)) == 0;
+    if (!tail_hist_ok) {
+        return false;
+    }
+
+    const bool layout_ok =
+        tr->ne[0] == n_conv + T && tr->ne[1] == C && tr->ne[2] == n_seqs && tr->ne[3] == 1 &&
+        tr->nb[0] == cols->nb[1] && tr->nb[1] == cols->nb[0] && tr->nb[2] == cols->nb[2] &&
+        padded2->ne[0] == n_conv + T && padded2->ne[1] == 1 && padded2->ne[2] == C * n_seqs &&
+        xr->ne[0] == 4 && xr->ne[1] == T && xr->ne[2] == C && xr->ne[3] == n_seqs &&
+        w->ne[0] == 4 && w->ne[1] == 1 && w->ne[2] == C && w->ne[3] == 1 &&
+        (w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) &&
+        ggml_is_contiguous(w) &&
+        yp->ne[0] == C && yp->ne[1] == T && yp->ne[2] == 1 && yp->ne[3] == n_seqs &&
+        yp->nb[0] == y->nb[2] && yp->nb[1] == y->nb[1] && yp->nb[2] == y->nb[0] && yp->nb[3] == y->nb[3];
+    if (!layout_ok) {
+        return false;
+    }
+
+    const int64_t n_elems = C * T * n_seqs;
+    const bool types_contig_ok =
+        state->type == GGML_TYPE_F32 && x_norm->type == GGML_TYPE_F32 && im->type == GGML_TYPE_F32 &&
+        gated->type == GGML_TYPE_F32 && hidden->type == GGML_TYPE_F32 && add2->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(state) && ggml_is_contiguous(x_norm) &&
+        ggml_is_contiguous(gated) && ggml_is_contiguous(hidden) && ggml_is_contiguous(add2) &&
+        ggml_nelements(gated) == n_elems && ggml_nelements(hidden) == n_elems && ggml_nelements(add2) == n_elems &&
+        ggml_are_same_shape(gated, sr) && ggml_are_same_shape(hidden, add1) && ggml_are_same_shape(hidden, add2);
+    if (!types_contig_ok) {
+        return false;
+    }
+
+    m = { state, x_norm, w, gated, hidden, hist_dst, add2, (int) d0, (int) tail_start };
+    return true;
+}
+
+static int ggml_cuda_try_fuse_ple_conv(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    ggml_cuda_ple_conv_match m;
+    if (!ggml_cuda_match_ple_conv(cgraph, i, m)) {
+        return 0;
+    }
+    if (ggml_cuda_tensors_overlap(m.dst, m.hist_dst) ||
+        ggml_cuda_tensors_overlap(m.dst, m.state) ||
+        ggml_cuda_tensors_overlap(m.dst, m.w) ||
+        ggml_cuda_tensors_overlap(m.hist_dst, m.state) ||
+        ggml_cuda_tensors_overlap(m.hist_dst, m.x_norm) ||
+        ggml_cuda_tensors_overlap(m.hist_dst, m.w) ||
+        ggml_cuda_tensors_overlap(m.hist_dst, m.gated) ||
+        ggml_cuda_tensors_overlap(m.hist_dst, m.hidden)) {
+        return 0;
+    }
+    // Each thread (c, seq) loads x_norm/gated/hidden for its own (c, t, seq) before writing dst[c, t, seq],
+    // so exact in-place aliasing (e.g., gallocr aliasing add2 onto hidden or gated) is safe; reject partial overlap.
+    const ggml_tensor * same_layout_ins[] = { m.x_norm, m.gated, m.hidden };
+    for (const ggml_tensor * in : same_layout_ins) {
+        if (m.dst->data != in->data && ggml_cuda_tensors_overlap(m.dst, in)) {
+            return 0;
+        }
+    }
+    ggml_cuda_op_ple_conv_silu_add(*cuda_ctx, m.state, m.x_norm, m.w, m.gated, m.hidden, m.hist_dst, m.dst,
+        m.dil, m.tail_start);
+    return 17;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (cuda_ctx->deferred_reduction.join == cgraph->nodes[i]) {
         ggml_cuda_launch_deferred_reduction(cuda_ctx, cgraph, i);
@@ -2918,6 +3246,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (int n = ggml_cuda_try_fuse_dflash2_conv(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_ple_gate_norm(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_ple_conv(cuda_ctx, cgraph, i)) {
         return n;
     }
 
@@ -3641,6 +3977,20 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        ggml_cuda_ple_gate_norm_match ple_gn;
+        if (ggml_cuda_match_ple_gate_norm(cgraph, i, cuda_ctx->device, ple_gn)) {
+            add_alloc_deps(i, i + 15);
+            i += 15;
+            continue;
+        }
+
+        ggml_cuda_ple_conv_match ple_cv;
+        if (ggml_cuda_match_ple_conv(cgraph, i, ple_cv)) {
+            add_alloc_deps(i, i + 17);
+            i += 17;
+            continue;
+        }
+
         int g0 = 0;
         if (const int ng = ggml_cuda_match_add_hc_post(cgraph, i, false, g0)) {
             add_alloc_deps(i, g0 + ng);

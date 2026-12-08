@@ -3,6 +3,7 @@
 #include "common-reduce.cuh"
 #include "internal-ops.cuh"
 #include "top-k-mask.cuh"
+#include "unary.cuh"
 
 #include <algorithm>
 #include <chrono>
@@ -2079,4 +2080,272 @@ bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst, c
     }
     iop->forward(ctx, dst, cgraph, node_idx);
     return true;
+}
+
+// Fused PLE gate + norm chain (ncols = 2048, block = 512, matches rms_norm_f32 and reduce_row_f32 bit-for-bit).
+static __global__ void __launch_bounds__(512) ple_gate_norm_f32(
+        const float * hidden,
+        const float * w_query,
+        const float * key,
+        const float * v3,
+        const float * w_conv,
+        float       * gated_dst,
+        float       * norm_dst,
+        const int   hc,
+        const float eps1,
+        const float scale_s,
+        const float clamp_min,
+        const float clamp_max,
+        const float eps2) {
+    ggml_cuda_pdl_lc();
+
+    constexpr int ncols  = 2048;
+    constexpr int ncols4 = 512;
+    const int h   = blockIdx.x;
+    const int t   = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    const int64_t row_off4 = ((int64_t) t * hc + h) * ncols4;
+    const int64_t w_off4   = (int64_t) h * ncols4;
+
+    // Preload static weights before waiting on preceding kernel completion.
+    const float4 wq = ((const float4 *) w_query)[w_off4 + tid];
+    const float4 wc = ((const float4 *) w_conv)[w_off4 + tid];
+
+    ggml_cuda_pdl_sync();
+
+    const float4 hx = ((const float4 *) hidden)[row_off4 + tid];
+    const float4 kx = ((const float4 *) key)[row_off4 + tid];
+    const float4 vx = ((const float4 *) v3)[row_off4 + tid];
+
+    __shared__ float s_sum[32];
+    __shared__ float s_prod[ncols];
+
+    // 1. query = rms_norm(hidden) * w_query (matches rms_norm_f32<float, 512, 1, true, true>).
+    float sq = 0.0f;
+    sq += hx.x*hx.x + hx.y*hx.y + hx.z*hx.z + hx.w*hx.w;
+    sq = block_reduce<block_reduce_method::SUM, 512>(sq, s_sum);
+    const float sc1 = rsqrtf(sq / ncols + eps1);
+
+    float4 q = make_float4(sc1*hx.x, sc1*hx.y, sc1*hx.z, sc1*hx.w);
+    q.x *= wq.x;
+    q.y *= wq.y;
+    q.z *= wq.z;
+    q.w *= wq.w;
+
+    // 2. sum_rows(key * query) matching reduce_row_f32 exact thread summation order (blockDim=512, num_unroll=8).
+    s_prod[4*tid + 0] = kx.x * q.x;
+    s_prod[4*tid + 1] = kx.y * q.y;
+    s_prod[4*tid + 2] = kx.z * q.z;
+    s_prod[4*tid + 3] = kx.w * q.w;
+    __syncthreads();
+
+    float dot = (((s_prod[tid] + s_prod[tid + 512]) + s_prod[tid + 1024]) + s_prod[tid + 1536]);
+    dot = block_reduce<block_reduce_method::SUM, 512>(dot, s_sum);
+
+    // 3. gate = sigmoid(sgn(s) * sqrt(clamp(|s|, clamp_min, clamp_max)))
+    const float s   = dot * scale_s;
+    const float sgn = (s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f));
+    const float av  = fabsf(s);
+    const float cl  = av < clamp_min ? clamp_min : (av > clamp_max ? clamp_max : av);
+    const float mag = sqrtf(cl);
+    const float g   = 1.0f / (1.0f + expf(-(sgn * mag)));
+
+    // 4. gated = v3 * gate
+    const float4 gv = make_float4(vx.x * g, vx.y * g, vx.z * g, vx.w * g);
+    ((float4 *) gated_dst)[row_off4 + tid] = gv;
+
+    // 5. normalized = rms_norm(gated) * w_conv (matches rms_norm_f32<float, 512, 1, true, true>).
+    __syncthreads();
+    float sq2 = 0.0f;
+    sq2 += gv.x*gv.x + gv.y*gv.y + gv.z*gv.z + gv.w*gv.w;
+    sq2 = block_reduce<block_reduce_method::SUM, 512>(sq2, s_sum);
+    const float sc2 = rsqrtf(sq2 / ncols + eps2);
+
+    float4 nv = make_float4(sc2*gv.x, sc2*gv.y, sc2*gv.z, sc2*gv.w);
+    nv.x *= wc.x;
+    nv.y *= wc.y;
+    nv.z *= wc.z;
+    nv.w *= wc.w;
+    ((float4 *) norm_dst)[row_off4 + tid] = nv;
+}
+
+void ggml_cuda_op_ple_gate_norm(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * hidden,
+        const ggml_tensor * w_query,
+        const ggml_tensor * key,
+        const ggml_tensor * v3,
+        const ggml_tensor * w_conv,
+        ggml_tensor       * gated_dst,
+        ggml_tensor       * norm_dst,
+        float               eps1,
+        float               scale_s,
+        float               clamp_min,
+        float               clamp_max,
+        float               eps2) {
+    GGML_ASSERT(hidden->ne[0] == 2048);
+    const int hc = (int) hidden->ne[1];
+    const int T  = (int) hidden->ne[2];
+    const ggml_cuda_kernel_launch_params lp(dim3(hc, T, 1), dim3(512, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(ple_gate_norm_f32, lp,
+        (const float *) hidden->data,
+        (const float *) w_query->data,
+        (const float *) key->data,
+        (const float *) v3->data,
+        (const float *) w_conv->data,
+        (float *) gated_dst->data,
+        (float *) norm_dst->data,
+        hc, eps1, scale_s, clamp_min, clamp_max, eps2);
+}
+
+// Fused PLE conv state save + dilated depthwise causal conv (kern=4) + SiLU + residual adds.
+// Matches mul_mat_vec_f_small_k FMA pair order bit-for-bit for decode (T <= 8, n_conv + T <= 20).
+template <typename W_t>
+static __global__ void __launch_bounds__(64) ple_conv_silu_add_f32(
+        const float * state,
+        const float * x_norm,
+        const W_t   * w,
+        const float * gated,
+        const float * hidden,
+        float       * hist_dst,
+        float       * dst,
+        const int     C,
+        const int     n_conv,
+        const int     T,
+        const int     dil,
+        const int     n_dst,
+        const int     tail_start,
+        const int64_t hist_s2) {
+    ggml_cuda_pdl_lc();
+
+    const int tid = threadIdx.x;
+    const int c   = blockIdx.x * 64 + tid;
+    const int seq = blockIdx.y;
+    if (c >= C) {
+        return;
+    }
+
+    // Preload static 4-tap conv weights before PDL sync.
+    float w0, w1, w2, w3;
+    if constexpr (std::is_same_v<W_t, nv_bfloat16>) {
+#if defined(GGML_USE_HIP)
+        const int * wi = (const int *) (w + (int64_t) c * 4);
+        const int a0 = wi[0];
+        const int a1 = wi[1];
+        w0 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&a0)[0]);
+        w1 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&a0)[1]);
+        w2 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&a1)[0]);
+        w3 = ggml_cuda_cast<float>(reinterpret_cast<const nv_bfloat16 *>(&a1)[1]);
+#else
+        const nv_bfloat162 * w2p = (const nv_bfloat162 *) (w + (int64_t) c * 4);
+        const nv_bfloat162 a0 = w2p[0];
+        const nv_bfloat162 a1 = w2p[1];
+        w0 = __bfloat162float(a0.x);
+        w1 = __bfloat162float(a0.y);
+        w2 = __bfloat162float(a1.x);
+        w3 = __bfloat162float(a1.y);
+#endif
+    } else if constexpr (std::is_same_v<W_t, half>) {
+        const half2 * w2p = (const half2 *) (w + (int64_t) c * 4);
+        const float2 a0 = __half22float2(w2p[0]);
+        const float2 a1 = __half22float2(w2p[1]);
+        w0 = a0.x; w1 = a0.y; w2 = a1.x; w3 = a1.y;
+    } else {
+        const float4 a = ((const float4 *) (w + (int64_t) c * 4))[0];
+        w0 = a.x; w1 = a.y; w2 = a.z; w3 = a.w;
+    }
+
+    ggml_cuda_pdl_sync();
+
+    // Bank-conflict-free shared staging (20 x 64 = 5 KB) avoids local-memory stack spills on dynamic indexing.
+    __shared__ float s_buf[20][64];
+    const float * st_seq  = state    + (int64_t) seq * n_conv * C + c;
+    const float * xn_seq  = x_norm   + (int64_t) seq * T * C + c;
+    const float * gt_seq  = gated    + (int64_t) seq * T * C + c;
+    const float * hd_seq  = hidden   + (int64_t) seq * T * C + c;
+    float       * hs_seq  = hist_dst + (int64_t) seq * hist_s2 + c;
+    float       * out_seq = dst      + (int64_t) seq * T * C + c;
+
+    for (int j = 0; j < n_conv; ++j) {
+        s_buf[j][tid] = st_seq[(int64_t) j * C];
+    }
+    for (int t = 0; t < T; ++t) {
+        s_buf[n_conv + t][tid] = xn_seq[(int64_t) t * C];
+    }
+
+    for (int j = 0; j < n_dst; ++j) {
+        hs_seq[(int64_t) j * C] = s_buf[tail_start + j][tid];
+    }
+
+    for (int t = 0; t < T; ++t) {
+        const float x0 = s_buf[t][tid];
+        const float x1 = s_buf[t + dil][tid];
+        const float x2 = s_buf[t + 2 * dil][tid];
+        const float x3 = s_buf[t + 3 * dil][tid];
+        float conv_val;
+        if constexpr (std::is_same_v<W_t, float>) {
+            // Matches mul_mat_vec_f_small_k float4 path: fma(w3,x3, fma(w2,x2, fma(w1,x1, fma(w0,x0, 0)))).
+            float v = 0.0f;
+            v = fmaf(w0, x0, v);
+            v = fmaf(w1, x1, v);
+            v = fmaf(w2, x2, v);
+            v = fmaf(w3, x3, v);
+            conv_val = v;
+        } else {
+            // Matches mul_mat_vec_f_small_k bf16/f16 pair path: (s0 + 0) + (s1 + 0).
+            float s0 = 0.0f;
+            float s1 = 0.0f;
+            s0 = fmaf(w0, x0, s0);
+            s0 = fmaf(w1, x1, s0);
+            s1 = fmaf(w2, x2, s1);
+            s1 = fmaf(w3, x3, s1);
+            conv_val = s0 + s1;
+        }
+        const float conv_act = ggml_cuda_op_silu_single(conv_val);
+        const float g_val    = gt_seq[(int64_t) t * C];
+        const float h_val    = hd_seq[(int64_t) t * C];
+        out_seq[(int64_t) t * C] = __fadd_rn(h_val, __fadd_rn(g_val, conv_act));
+    }
+}
+
+void ggml_cuda_op_ple_conv_silu_add(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * state,
+        const ggml_tensor * x_norm,
+        const ggml_tensor * w,
+        const ggml_tensor * gated,
+        const ggml_tensor * hidden,
+        ggml_tensor       * hist_dst,
+        ggml_tensor       * dst,
+        int                 dil,
+        int                 tail_start) {
+    const int C      = (int) state->ne[0];
+    const int n_conv = (int) state->ne[1];
+    const int n_seqs = (int) state->ne[2];
+    const int T      = (int) x_norm->ne[1];
+    const int n_dst  = (int) hist_dst->ne[1];
+    const int64_t hist_s2 = (int64_t) (hist_dst->nb[2] / sizeof(float));
+
+    GGML_ASSERT(n_conv + T <= 20);
+    const ggml_cuda_kernel_launch_params lp(dim3((C + 63) / 64, n_seqs, 1), dim3(64, 1, 1), 0, ctx.stream());
+    if (w->type == GGML_TYPE_BF16) {
+        ggml_cuda_kernel_launch(ple_conv_silu_add_f32<nv_bfloat16>, lp,
+            (const float *) state->data, (const float *) x_norm->data, (const nv_bfloat16 *) w->data,
+            (const float *) gated->data, (const float *) hidden->data,
+            (float *) hist_dst->data, (float *) dst->data,
+            C, n_conv, T, dil, n_dst, tail_start, hist_s2);
+    } else if (w->type == GGML_TYPE_F16) {
+        ggml_cuda_kernel_launch(ple_conv_silu_add_f32<half>, lp,
+            (const float *) state->data, (const float *) x_norm->data, (const half *) w->data,
+            (const float *) gated->data, (const float *) hidden->data,
+            (float *) hist_dst->data, (float *) dst->data,
+            C, n_conv, T, dil, n_dst, tail_start, hist_s2);
+    } else {
+        ggml_cuda_kernel_launch(ple_conv_silu_add_f32<float>, lp,
+            (const float *) state->data, (const float *) x_norm->data, (const float *) w->data,
+            (const float *) gated->data, (const float *) hidden->data,
+            (float *) hist_dst->data, (float *) dst->data,
+            C, n_conv, T, dil, n_dst, tail_start, hist_s2);
+    }
 }
