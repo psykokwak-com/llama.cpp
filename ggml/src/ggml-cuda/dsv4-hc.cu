@@ -493,8 +493,6 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix
     const int r0   = rg*R;
     const int e0   = warp*kw + 4*lane;
 
-    ggml_cuda_pdl_lc();
-
     int   q[R][niter];
     float d[R][niter];
 #pragma unroll
@@ -514,6 +512,7 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix
     }
 
     ggml_cuda_pdl_sync();
+    ggml_cuda_pdl_lc();
 
     float4 xw[nt][niter];
 #pragma unroll
