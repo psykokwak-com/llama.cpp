@@ -416,35 +416,40 @@ static __global__ void flash_attn_mask_compact_chunks(
     const int sequence = blockIdx.z;
     const int64_t list_idx = int64_t(sequence)*gridDim.y + group;
 
-    __shared__ int s_counts[FATTN_COMPACT_MASK_MAX_CHUNKS];
+    static_assert(FATTN_COMPACT_MASK_MAX_CHUNKS <= 256, "one chunk count per thread");
     __shared__ int warp_offsets[256/warp_size];
+    __shared__ int warp_before[256/warp_size];
+    __shared__ int warp_total[256/warp_size];
     __shared__ int row_count;
     __shared__ int chunk_count;
     __shared__ int my_count_s;
     __shared__ int total_count_s;
 
-    if (tid < n_chunks) {
-        s_counts[tid] = chunk_counts_ptr[list_idx*n_chunks + tid];
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        int off = 0;
-        int my_c = 0;
-        int my_off = 0;
-        for (int c = 0; c < n_chunks; ++c) {
-            const int cnt = s_counts[c];
-            if (c == chunk) {
-                my_off = off;
-                my_c   = cnt;
-            }
-            off += cnt;
+    {
+        const int cnt    = tid < n_chunks ? chunk_counts_ptr[list_idx*n_chunks + tid] : 0;
+        const int before = warp_reduce_sum(tid < chunk ? cnt : 0);
+        const int total  = warp_reduce_sum(cnt);
+        if (tid == chunk) {
+            my_count_s = cnt;
         }
-        row_count     = my_off;
-        my_count_s    = my_c;
-        total_count_s = off;
+        if (lane == 0) {
+            warp_before[warp] = before;
+            warp_total[warp]  = total;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int my_off = 0;
+            int off    = 0;
+#pragma unroll
+            for (int iw = 0; iw < 256/warp_size; ++iw) {
+                my_off += warp_before[iw];
+                off    += warp_total[iw];
+            }
+            row_count     = my_off;
+            total_count_s = off;
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     int32_t * indices = indices_ptr + list_idx*n_kv_max;
 
