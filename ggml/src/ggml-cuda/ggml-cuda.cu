@@ -3216,6 +3216,126 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+static int ggml_cuda_try_fuse_qsa_pool(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    static const bool enabled = [] {
+        const char * e = getenv("GGML_CUDA_QSA_POOL_FUSE");
+        return e == nullptr || atoi(e) != 0;
+    }();
+
+    ggml_tensor * gr = cgraph->nodes[i];
+    if (!enabled || gr->op != GGML_OP_GET_ROWS || gr->type != GGML_TYPE_F32 || !ggml_cuda_qsa_pool_rope_supported(gr->src[0]->type) ||
+        gr->src[1]->type != GGML_TYPE_I32 || gr->ne[0] != 4*WARP_SIZE || gr->ne[2] != 1 || gr->ne[3] != 1 ||
+        !ggml_is_contiguous(gr) || !ggml_is_contiguous(gr->src[1])) {
+        return 0;
+    }
+
+    constexpr int max_nodes = 32;
+    int     idxs[max_nodes];
+    ggml_op ops[max_nodes];
+    int     n = 0;
+
+    ggml_tensor * chain = nullptr;
+    ggml_tensor * sc    = nullptr;
+    ggml_tensor * rn    = nullptr;
+    ggml_tensor * mu    = nullptr;
+    ggml_tensor * ro    = nullptr;
+    ggml_tensor * sr    = nullptr;
+    int64_t       slice_nb1 = 0;
+    int           n_add = 0;
+    int           last  = -1;
+
+    const auto is_slice = [&](const ggml_tensor * t, int j) {
+        return t->view_src == gr && t->op == GGML_OP_VIEW && t->view_offs == (size_t) j*gr->nb[1] && t->ne[0] == gr->ne[0] &&
+            t->nb[0] == gr->nb[0] && (slice_nb1 == 0 || (int64_t) t->nb[1] == slice_nb1) && t->ne[2] == 1 && t->ne[3] == 1;
+    };
+
+    idxs[n]  = i;
+    ops[n++] = gr->op;
+
+    for (int k = i + 1; k < cgraph->n_nodes; ++k) {
+        ggml_tensor * nd = cgraph->nodes[k];
+        if (ggml_cuda_is_view_or_noop(nd)) {
+            if (nd->view_src != nullptr && (nd->view_src == gr || nd->view_src == mu || nd->view_src == ro)) {
+                if (n == max_nodes) {
+                    return 0;
+                }
+                idxs[n]  = k;
+                ops[n++] = nd->op;
+            }
+            continue;
+        }
+        if (n == max_nodes) {
+            return 0;
+        }
+        if (nd->op == GGML_OP_ADD && !sc && (n_add == 0 ? is_slice(nd->src[0], 0) : nd->src[0] == chain) &&
+                is_slice(nd->src[1], n_add + 1) && ggml_are_same_shape(nd->src[0], nd->src[1]) &&
+                ggml_are_same_shape(nd, nd->src[1]) && (n_add > 0 || nd->src[0]->nb[1] == nd->src[1]->nb[1])) {
+            slice_nb1 = nd->src[1]->nb[1];
+            chain = nd;
+            n_add++;
+        } else if (nd->op == GGML_OP_SCALE && chain && !sc && nd->src[0] == chain) {
+            sc = nd;
+        } else if (nd->op == GGML_OP_RMS_NORM && sc && !rn && nd->src[0] == sc) {
+            rn = nd;
+        } else if (nd->op == GGML_OP_MUL && rn && !mu && nd->src[0] == rn) {
+            mu = nd;
+        } else if (nd->op == GGML_OP_ROPE && mu && !ro && nd->src[0]->view_src == mu) {
+            ro = nd;
+        } else if (nd->op == GGML_OP_SET_ROWS && ro && nd->src[0]->view_src == ro) {
+            sr   = nd;
+            last = k;
+        } else {
+            return 0;
+        }
+        idxs[n]  = k;
+        ops[n++] = nd->op;
+        if (sr) {
+            break;
+        }
+    }
+    if (!sr) {
+        return 0;
+    }
+
+    const int     kpool  = n_add + 1;
+    const int64_t n_pool = chain->ne[1];
+    const ggml_tensor * w   = mu->src[1];
+    const ggml_tensor * rsrc = ro->src[0];
+    const ggml_tensor * ssrc = sr->src[0];
+    const ggml_tensor * sidx = sr->src[1];
+
+    const int mode   = ((const int32_t *) ro->op_params)[2];
+    const int n_dims = ((const int32_t *) ro->op_params)[1];
+    const int n_offs = ((const int32_t *) ro->op_params)[15];
+
+    const bool ok =
+        gr->ne[1] == kpool*n_pool && slice_nb1 == kpool*(int64_t) gr->nb[1] &&
+        chain->type == GGML_TYPE_F32 && ggml_is_contiguous(chain) && chain->ne[0] == gr->ne[0] && chain->ne[2] == 1 && chain->ne[3] == 1 &&
+        sc->type == GGML_TYPE_F32 && ggml_is_contiguous(sc) && rn->type == GGML_TYPE_F32 && ggml_is_contiguous(rn) &&
+        mu->type == GGML_TYPE_F32 && ggml_is_contiguous(mu) && ggml_are_same_shape(mu, rn) &&
+        w->type == GGML_TYPE_F32 && ggml_is_contiguous(w) && w->ne[0] == gr->ne[0] && ggml_nrows(w) == 1 &&
+        (uintptr_t) w->data % 16 == 0 && (uintptr_t) sc->data % 16 == 0 && (uintptr_t) rn->data % 16 == 0 &&
+        ro->type == GGML_TYPE_F32 && rsrc->type == GGML_TYPE_F32 && ggml_is_contiguous(rsrc) &&
+        rsrc->ne[0] == gr->ne[0] && rsrc->ne[1] == 1 && rsrc->ne[2] == n_pool && rsrc->ne[3] == 1 &&
+        (mode & GGML_ROPE_TYPE_MROPE) && !(mode & GGML_ROPE_TYPE_NEOX) && mode != GGML_ROPE_TYPE_VISION &&
+        n_dims > 0 && n_dims % 2 == 0 && n_offs >= 0 && n_offs % 2 == 0 && n_offs + n_dims <= gr->ne[0] &&
+        ro->src[1]->type == GGML_TYPE_I32 && ro->src[1]->ne[0] >= 4*n_pool &&
+        (ro->src[2] == nullptr || ro->src[2]->type == GGML_TYPE_F32) &&
+        sr->type == gr->src[0]->type && sr->ne[0] == gr->ne[0] && ssrc->type == GGML_TYPE_F32 && ggml_is_contiguous(ssrc) &&
+        ssrc->ne[0] == gr->ne[0] && ggml_nrows(ssrc) == n_pool && ssrc->ne[1] == n_pool &&
+        (sidx->type == GGML_TYPE_I64 || sidx->type == GGML_TYPE_I32) && ggml_is_contiguous(sidx) && sidx->ne[0] == n_pool &&
+        ggml_nrows(sidx) == 1 && n_pool <= INT_MAX &&
+        ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, &last, 1);
+    if (!ok) {
+        return 0;
+    }
+
+    if (n_pool > 0) {
+        ggml_cuda_op_qsa_pool_rope(ctx, gr, kpool, sc, rn, w, ro, sr);
+    }
+    return last - i;
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -3425,9 +3545,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (i_last + 1 < cgraph->n_nodes) {
                         ggml_cgraph branch = *cgraph;
                         branch.n_nodes = i_last + 1;
-                        nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, &branch, i);
+                        nodes_to_skip = ggml_cuda_try_fuse_qsa_pool(*cuda_ctx, &branch, i);
+                        if (nodes_to_skip == 0) {
+                            nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, &branch, i);
+                        }
                     } else {
-                        nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                        nodes_to_skip = ggml_cuda_try_fuse_qsa_pool(*cuda_ctx, cgraph, i);
+                        if (nodes_to_skip == 0) {
+                            nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+                        }
                     }
                 }
 

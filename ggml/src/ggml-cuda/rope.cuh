@@ -10,3 +10,9 @@ void ggml_cuda_op_rope_back(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 void ggml_cuda_op_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * out);
 
 void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx, ggml_tensor * rms_norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * out);
+
+bool ggml_cuda_qsa_pool_rope_supported(ggml_type type);
+
+void ggml_cuda_op_qsa_pool_rope(ggml_backend_cuda_context & ctx, const ggml_tensor * get_rows, int kpool,
+        const ggml_tensor * scale, const ggml_tensor * rms_norm, const ggml_tensor * mul_src, const ggml_tensor * rope,
+        const ggml_tensor * set_rows);

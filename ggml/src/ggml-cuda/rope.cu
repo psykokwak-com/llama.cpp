@@ -1,4 +1,5 @@
 #include "convert.cuh"
+#include "cpy-utils.cuh"
 #include "ggml-cuda/common-context.cuh"
 #include "ggml-cuda/common-launch.cuh"
 #include "ggml-cuda/common-reduce.cuh"
@@ -1051,5 +1052,223 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
         launch((const nv_bfloat16 *) x->data, (nv_bfloat16 *) dst_d);
     } else {
         GGML_ABORT("fatal error");
+    }
+}
+
+// get_rows + the kpool-1 member adds + scale + rms_norm*w + multi rope + set_rows of a q4_0/q8_0 cache, one warp per
+// pool, each step written as the unfused kernel writes it so the pooled keys stay bit-identical
+template <typename block_t>
+static __device__ __forceinline__ float4 qsa_pool_load4(const block_t * b, const int j);
+
+template <>
+__device__ __forceinline__ float4 qsa_pool_load4<block_q8_0>(const block_q8_0 * b, const int j) {
+    const float d = b->d;
+    float4 x;
+    x.x = b->qs[j + 0];
+    x.y = b->qs[j + 1];
+    x.z = b->qs[j + 2];
+    x.w = b->qs[j + 3];
+    x.x *= d;
+    x.y *= d;
+    x.z *= d;
+    x.w *= d;
+    return x;
+}
+
+template <>
+__device__ __forceinline__ float4 qsa_pool_load4<block_q4_0>(const block_q4_0 * b, const int j) {
+    const float d     = b->d;
+    const int   shift = j < QK4_0/2 ? 0 : 4;
+    const int   jq    = j % (QK4_0/2);
+    float4 x;
+    x.x = (b->qs[jq + 0] >> shift) & 0xF;
+    x.y = (b->qs[jq + 1] >> shift) & 0xF;
+    x.z = (b->qs[jq + 2] >> shift) & 0xF;
+    x.w = (b->qs[jq + 3] >> shift) & 0xF;
+    x.x = (x.x - 8.0f) * d;
+    x.y = (x.y - 8.0f) * d;
+    x.z = (x.z - 8.0f) * d;
+    x.w = (x.w - 8.0f) * d;
+    return x;
+}
+
+static __device__ __forceinline__ void qsa_pool_quantize(const float * x, block_q8_0 * y) {
+    quantize_f32_q8_0_block(x, y);
+}
+
+static __device__ __forceinline__ void qsa_pool_quantize(const float * x, block_q4_0 * y) {
+    quantize_f32_q4_0_block(x, y);
+}
+
+template <typename block_t, int qk, bool has_ff, typename idx_t>
+static __global__ void qsa_pool_rope(
+        const char * __restrict__ src, const int64_t src_nb1, const int32_t * __restrict__ src_idx, const int kpool,
+        const float scale, const float bias, const float eps, const float * __restrict__ mul,
+        const int n_dims, const int n_offs, const int32_t * __restrict__ pos, const int n_pool,
+        const float freq_scale, const float ext_factor, const float attn_factor, const rope_corr_dims corr_dims,
+        const float theta_scale, const float * __restrict__ freq_factors, const mrope_sections sections, const bool is_imrope,
+        char * __restrict__ dst, const int64_t dst_nb1, const idx_t * __restrict__ dst_idx) {
+    constexpr int ncols = 4*WARP_SIZE;
+
+    __shared__ float xn[ncols];
+    __shared__ float xr[ncols];
+
+    ggml_cuda_pdl_lc();
+
+    const int ip  = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int c   = 4*tid;
+
+    ggml_cuda_pdl_sync();
+
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int j = 0; j < kpool; ++j) {
+        const block_t * b = (const block_t *) (src + src_idx[ip*kpool + j]*src_nb1) + c/qk;
+        const float4    x = qsa_pool_load4(b, c%qk);
+        if (j == 0) {
+            v = x;
+        } else {
+            v.x = v.x + x.x;
+            v.y = v.y + x.y;
+            v.z = v.z + x.z;
+            v.w = v.w + x.w;
+        }
+    }
+    v.x = scale*v.x + bias;
+    v.y = scale*v.y + bias;
+    v.z = scale*v.z + bias;
+    v.w = scale*v.w + bias;
+
+    float tmp = 0.0f;
+    tmp += v.x*v.x + v.y*v.y + v.z*v.z + v.w*v.w;
+    tmp = warp_reduce_sum(tmp);
+    const float rs = rsqrtf(tmp / ncols + eps);
+
+    float4 r = make_float4(rs*v.x, rs*v.y, rs*v.z, rs*v.w);
+    const float4 m = ((const float4 *) mul)[tid];
+    r.x *= m.x;
+    r.y *= m.y;
+    r.z *= m.z;
+    r.w *= m.w;
+    xn[c + 0] = r.x;
+    xn[c + 1] = r.y;
+    xn[c + 2] = r.z;
+    xn[c + 3] = r.w;
+    __syncwarp();
+
+    for (int i0 = 2*tid; i0 < ncols; i0 += 2*WARP_SIZE) {
+        if (i0 < n_offs || i0 >= n_offs + n_dims) {
+            xr[i0 + 0] = xn[i0 + 0];
+            xr[i0 + 1] = xn[i0 + 1];
+            continue;
+        }
+
+        const int iw = i0 - n_offs;
+
+        const float theta_base  = pos[rope_mrope_pos_idx(iw, ip, n_pool, sections, is_imrope)] * powf(theta_scale, iw / 2.0f);
+        const float freq_factor = has_ff ? freq_factors[iw/2] : 1.0f;
+
+        float cos_theta;
+        float sin_theta;
+        rope_yarn<true>(theta_base/freq_factor, freq_scale, corr_dims, iw, ext_factor, attn_factor, cos_theta, sin_theta);
+
+        const int   ic = n_offs + iw/2;
+        const float x0 = xn[ic];
+        const float x1 = xn[ic + n_dims/2];
+
+        xr[ic]            = x0*cos_theta - x1*sin_theta;
+        xr[ic + n_dims/2] = x0*sin_theta + x1*cos_theta;
+    }
+    __syncwarp();
+
+    if (tid < ncols/qk) {
+        qsa_pool_quantize(xr + tid*qk, (block_t *) (dst + (int64_t) dst_idx[ip]*dst_nb1) + tid);
+    }
+}
+
+bool ggml_cuda_qsa_pool_rope_supported(ggml_type type) {
+    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0;
+}
+
+void ggml_cuda_op_qsa_pool_rope(ggml_backend_cuda_context & ctx, const ggml_tensor * get_rows, int kpool,
+        const ggml_tensor * scale, const ggml_tensor * rms_norm, const ggml_tensor * mul_src, const ggml_tensor * rope,
+        const ggml_tensor * set_rows) {
+    const ggml_type type = get_rows->src[0]->type;
+    GGML_ASSERT(ggml_cuda_qsa_pool_rope_supported(type) && set_rows->type == type && get_rows->ne[0] == 4*WARP_SIZE);
+
+    float scale_v;
+    float bias_v;
+    float eps;
+    memcpy(&scale_v, (const float *) scale->op_params + 0, sizeof(float));
+    memcpy(&bias_v,  (const float *) scale->op_params + 1, sizeof(float));
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    const int n_dims     = ((const int32_t *) rope->op_params)[1];
+    const int mode       = ((const int32_t *) rope->op_params)[2];
+    const int n_ctx_orig = ((const int32_t *) rope->op_params)[4];
+    const int n_offs     = ((const int32_t *) rope->op_params)[15];
+
+    float freq_base;
+    float freq_scale;
+    float ext_factor;
+    float attn_factor;
+    float beta_fast;
+    float beta_slow;
+    mrope_sections sections;
+
+    memcpy(&freq_base,   (const int32_t *) rope->op_params +  5, sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) rope->op_params +  6, sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) rope->op_params +  7, sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) rope->op_params +  8, sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) rope->op_params +  9, sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) rope->op_params + 10, sizeof(float));
+    memcpy(&sections.v,  (const int32_t *) rope->op_params + 11, sizeof(int) * 4);
+
+    const bool is_imrope = mode == GGML_ROPE_TYPE_IMROPE;
+
+    rope_corr_dims corr_dims;
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(rope), corr_dims.v);
+
+    const float theta_scale = powf(freq_base, -2.0f / n_dims);
+
+    const int     n_pool       = rope->src[0]->ne[2];
+    const float * freq_factors = rope->src[2] ? (const float *) rope->src[2]->data : nullptr;
+
+    const char *    src     = (const char *) get_rows->src[0]->data;
+    const int64_t   src_nb1 = get_rows->src[0]->nb[1];
+    const int32_t * src_idx = (const int32_t *) get_rows->src[1]->data;
+    const int32_t * pos     = (const int32_t *) rope->src[1]->data;
+    char *          dst     = (char *) set_rows->data;
+    const int64_t   dst_nb1 = set_rows->nb[1];
+    const void *    dst_idx = set_rows->src[1]->data;
+
+    const ggml_cuda_kernel_launch_params params(dim3(n_pool), dim3(WARP_SIZE), 0, ctx.stream());
+
+    const auto launch = [&](auto block, auto qk, auto has_ff, auto idx) {
+        using block_t = decltype(block);
+        using idx_t   = decltype(idx);
+        ggml_cuda_kernel_launch(qsa_pool_rope<block_t, decltype(qk)::value, decltype(has_ff)::value, idx_t>, params,
+            src, src_nb1, src_idx, kpool, scale_v, bias_v, eps, (const float *) mul_src->data, n_dims, n_offs, pos, n_pool,
+            freq_scale, ext_factor, attn_factor, corr_dims, theta_scale, freq_factors, sections, is_imrope,
+            dst, dst_nb1, (const idx_t *) dst_idx);
+    };
+    const auto launch_idx = [&](auto block, auto qk, auto has_ff) {
+        if (set_rows->src[1]->type == GGML_TYPE_I64) {
+            launch(block, qk, has_ff, int64_t{});
+        } else {
+            launch(block, qk, has_ff, int32_t{});
+        }
+    };
+    const auto launch_ff = [&](auto block, auto qk) {
+        if (freq_factors) {
+            launch_idx(block, qk, std::true_type{});
+        } else {
+            launch_idx(block, qk, std::false_type{});
+        }
+    };
+    if (type == GGML_TYPE_Q4_0) {
+        launch_ff(block_q4_0{}, std::integral_constant<int, QK4_0>{});
+    } else {
+        launch_ff(block_q8_0{}, std::integral_constant<int, QK8_0>{});
     }
 }
