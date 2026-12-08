@@ -2017,6 +2017,36 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 // try and fuse nodes and return the number of nodes to skip
 // the hc mix of qwen4exp: RMS_NORM, MUL(norm), RESHAPE, RESHAPE, MUL_MAT(down|inject), SCALE, VIEW(down), UNARY(SILU), MUL_MAT(up),
 // RESHAPE, DSV4_HC_PRE(gated); the SCALE stays an output for the inject rows that the HC_POST reads later
+// the device weights of the matmuls between a hc mix and the next hc_post, up to GGML_CUDA_HC_MIX_PREFETCH_KB in all
+static hc_mix_prefetch ggml_cuda_hc_mix_find_prefetch(const ggml_cgraph * cgraph, int j0) {
+    static const int64_t cap = (getenv("GGML_CUDA_HC_MIX_PREFETCH_KB") ? atoll(getenv("GGML_CUDA_HC_MIX_PREFETCH_KB")) : 4096)*1024;
+
+    hc_mix_prefetch pf = {};
+    int64_t total = 0;
+    int     n     = 0;
+    for (int j = j0; j < cgraph->n_nodes && n < HC_MIX_PREFETCH_MAX && total < cap; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (node->op == GGML_OP_DSV4_HC_POST || node->op == GGML_OP_DSV4_HC_PRE) {
+            break;
+        }
+        const ggml_tensor * w = node->src[0];
+        if (node->op != GGML_OP_MUL_MAT || w->buffer == nullptr || ggml_backend_buffer_is_host(w->buffer) ||
+                ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            continue;
+        }
+        const uintptr_t a  = ((uintptr_t) w->data + 15) & ~(uintptr_t) 15;
+        const int64_t   sz = std::min<int64_t>((int64_t) ((uintptr_t) w->data + ggml_nbytes(w) - a), cap - total) & ~(int64_t) 15;
+        if (sz <= 0) {
+            continue;
+        }
+        pf.ptr[n]  = (const char *) a;
+        pf.size[n] = sz;
+        total += sz;
+        ++n;
+    }
+    return pf;
+}
+
 static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static constexpr ggml_op ops[] = {
         GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_SCALE,
@@ -2093,7 +2123,7 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_
         return 0;
     }
 
-    ggml_cuda_op_dsv4_hc_mix(*cuda_ctx, rms, mul, mmd, sc, mmu, pre);
+    ggml_cuda_op_dsv4_hc_mix(*cuda_ctx, rms, mul, mmd, sc, mmu, pre, ggml_cuda_hc_mix_find_prefetch(cgraph, i + n));
     return n - 1;
 }
 

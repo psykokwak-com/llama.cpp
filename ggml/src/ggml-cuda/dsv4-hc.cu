@@ -612,10 +612,36 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix
 // One block per HC_MIX_UP_E positions: the gate rows of those positions in every stream, then the gated mean over the streams.
 // Warp w takes rows w, w + HC_MIX_NWARPS, ... so the values of lo_act that a lane reads serve all of its rows.
 // The normed stream is x*w_norm*rstd, with rstd from the down kernel.
+static __device__ __forceinline__ void hc_mix_prefetch_l2(const hc_mix_prefetch & pf) {
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+    int64_t total = 0;
+#pragma unroll
+    for (int r = 0; r < HC_MIX_PREFETCH_MAX; ++r) {
+        total += pf.size[r];
+    }
+    const int64_t chunk = ((total + gridDim.x - 1)/gridDim.x + 15) & ~(int64_t) 15;
+    const int64_t lo    = blockIdx.x*chunk;
+    const int64_t hi    = min(lo + chunk, total);
+    int64_t base = 0;
+#pragma unroll
+    for (int r = 0; r < HC_MIX_PREFETCH_MAX; ++r) {
+        const int64_t s0 = max(lo, base);
+        const int64_t s1 = min(hi, base + pf.size[r]);
+        if (s1 > s0) {
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(pf.ptr[r] + (s0 - base)), "r"((unsigned) (s1 - s0)) : "memory");
+        }
+        base += pf.size[r];
+    }
+#else
+    GGML_UNUSED(pf);
+#endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+}
+
 template <int nt>
 static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix_up_f32(
         const float * x, const float * w_norm, const float * rstd, const float * lo_act, const char * w_up, float * dst,
-        const int64_t sx1, const int64_t sx2, const int64_t sw1, const int64_t nb_up, const int64_t sd1, const float scale) {
+        const int64_t sx1, const int64_t sx2, const int64_t sw1, const int64_t nb_up, const int64_t sd1, const float scale,
+        const hc_mix_prefetch pf) {
     constexpr int n_embd = HC_MIX_N_EMBD;
     constexpr int n_lo   = HC_MIX_N_LO;
     constexpr int E      = HC_MIX_UP_E;
@@ -716,6 +742,9 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix
         }
         dst[e0 + el + to*sd1] = scale*sum;
     }
+    if (threadIdx.x == 0) {
+        hc_mix_prefetch_l2(pf);
+    }
 }
 
 bool ggml_cuda_hc_mix_supported(const int device, const int64_t n_embd, const int64_t hc, const int64_t n_lo, const int64_t n_tokens) {
@@ -735,7 +764,8 @@ template <int nt>
 static void hc_mix_launch(ggml_backend_cuda_context & ctx, const float * x, const float * w_norm, const char * w_down, const char * w_up,
         float * rstd, float * lo_inject, float * lo_act, float * dst,
         const int64_t sx1, const int64_t sx2, const int64_t sw1, const int n_rows, const int n_lo, const int64_t nb_down, const int64_t nb_up,
-        const int64_t sl1, const int64_t sd1, const float eps, const float scale, const float bias, const float pre_scale) {
+        const int64_t sl1, const int64_t sd1, const float eps, const float scale, const float bias, const float pre_scale,
+        const hc_mix_prefetch & pf) {
     const cudaStream_t stream = ctx.stream();
 
     auto kdown = dsv4_hc_mix_down_f32<nt>;
@@ -767,14 +797,14 @@ static void hc_mix_launch(ggml_backend_cuda_context & ctx, const float * x, cons
 
     const ggml_cuda_kernel_launch_params params(dim3(HC_MIX_N_EMBD/HC_MIX_UP_E, 1, 1), dim3(HC_MIX_NWARPS*WARP_SIZE, 1, 1), 0, stream);
     ggml_cuda_kernel_launch(dsv4_hc_mix_up_f32<nt>, params, x, w_norm, (const float *) rstd, (const float *) lo_act, w_up, dst,
-            sx1, sx2, sw1, nb_up, sd1, pre_scale);
+            sx1, sx2, sw1, nb_up, sd1, pre_scale, pf);
 }
 #endif // !defined(GGML_USE_HIP)
 
 void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
-        const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre) {
+        const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre, const hc_mix_prefetch & pf) {
 #if defined(GGML_USE_HIP)
-    GGML_UNUSED_VARS(ctx, rms, mul, mm_down, scale, mm_up, pre);
+    GGML_UNUSED_VARS(ctx, rms, mul, mm_down, scale, mm_up, pre, pf);
     GGML_ABORT("hc mix fusion needs clusters");
 #else
     const ggml_tensor * x      = rms->src[0];
@@ -803,7 +833,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor
 #define HC_MIX_CASE(n) \
     case n: hc_mix_launch<n>(ctx, (const float *) x->data, (const float *) w_norm->data, (const char *) w_down->data, (const char *) w_up->data, \
             rstd.get(), (float *) scale->data, lo.get(), (float *) pre->data, sx1, sx2, sw1, n_rows, n_lo, w_down->nb[1], w_up->nb[1], \
-            sl1, sd1, eps, sc, bias, pre_scale); break;
+            sl1, sd1, eps, sc, bias, pre_scale, pf); break;
 
     switch (nt) {
         HC_MIX_CASE(1)
