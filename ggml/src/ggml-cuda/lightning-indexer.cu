@@ -529,18 +529,6 @@ static __global__ void lightning_indexer_kernel_lanes(
     __shared__ float4 q_shared[N_TOKENS][N_HEAD][NL];
     __shared__ float  w_shared[N_TOKENS][N_HEAD];
 
-    for (int i = tid; i < n_batch*N_HEAD*NL; i += THREADS) {
-        const int t = i / (N_HEAD*NL);
-        const int h = (i / NL) % N_HEAD;
-        const int c = i % NL;
-        q_shared[t][h][c] = *(const float4 *) ((const char *) Q + t*nbq2 + i_stream*nbq3 + h*nbq1 + c*sizeof(float4));
-    }
-    if (tid < n_batch*N_HEAD) {
-        const int t = tid / N_HEAD;
-        w_shared[t][tid % N_HEAD] = *(const float *) ((const char *) W + t*nbw1 + i_stream*nbw3 + (tid % N_HEAD)*sizeof(float));
-    }
-    __syncthreads();
-
     float4 kv[N_PASSES][4];
 #pragma unroll
     for (int pass = 0; pass < N_PASSES; ++pass) {
@@ -559,27 +547,58 @@ static __global__ void lightning_indexer_kernel_lanes(
         }
     }
 
+    float m_val[N_PASSES];
 #pragma unroll
     for (int pass = 0; pass < N_PASSES; ++pass) {
         const int i_kv = blockIdx.x*K_VECS_PER_BLOCK + pass*KEYS_PER_PASS + tid/LANES;
-        float out = 0.0f;
+        const half * m_base = (const half *) ((const char *) M + l*nbm1 + (i_stream%nem3)*nbm3);
+        m_val[pass] = l < n_batch && i_kv < n_kv ? __half2float(m_base[i_kv]) : 0.0f;
+    }
+
+    for (int i = tid; i < n_batch*N_HEAD*NL; i += THREADS) {
+        const int t = i / (N_HEAD*NL);
+        const int h = (i / NL) % N_HEAD;
+        const int c = i % NL;
+        q_shared[t][h][c] = *(const float4 *) ((const char *) Q + t*nbq2 + i_stream*nbq3 + h*nbq1 + c*sizeof(float4));
+    }
+    if (tid < n_batch*N_HEAD) {
+        const int t = tid / N_HEAD;
+        w_shared[t][tid % N_HEAD] = *(const float *) ((const char *) W + t*nbw1 + i_stream*nbw3 + (tid % N_HEAD)*sizeof(float));
+    }
+    __syncthreads();
+
+    float out[N_PASSES];
 #pragma unroll
-        for (int t = 0; t < N_TOKENS; ++t) {
-            if (t >= n_batch) {
-                break;
+    for (int pass = 0; pass < N_PASSES; ++pass) {
+        out[pass] = 0.0f;
+    }
+#pragma unroll
+    for (int t = 0; t < N_TOKENS; ++t) {
+        if (t >= n_batch) {
+            break;
+        }
+        float score[N_PASSES];
+#pragma unroll
+        for (int pass = 0; pass < N_PASSES; ++pass) {
+            score[pass] = 0.0f;
+        }
+#pragma unroll
+        for (int h = 0; h < N_HEAD; ++h) {
+            float4 q_vec[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                q_vec[j] = q_shared[t][h][l + j*LANES];
             }
-            float score = 0.0f;
 #pragma unroll
-            for (int h = 0; h < N_HEAD; ++h) {
+            for (int pass = 0; pass < N_PASSES; ++pass) {
                 float p[4];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    const float4 q_vec = q_shared[t][h][l + j*LANES];
                     p[j] = 0.0f;
-                    ggml_cuda_mad(p[j], q_vec.x, kv[pass][j].x);
-                    ggml_cuda_mad(p[j], q_vec.y, kv[pass][j].y);
-                    ggml_cuda_mad(p[j], q_vec.z, kv[pass][j].z);
-                    ggml_cuda_mad(p[j], q_vec.w, kv[pass][j].w);
+                    ggml_cuda_mad(p[j], q_vec[j].x, kv[pass][j].x);
+                    ggml_cuda_mad(p[j], q_vec[j].y, kv[pass][j].y);
+                    ggml_cuda_mad(p[j], q_vec[j].z, kv[pass][j].z);
+                    ggml_cuda_mad(p[j], q_vec[j].w, kv[pass][j].w);
                 }
                 float sum = (p[0] + p[2]) + (p[1] + p[3]);
 #pragma unroll
@@ -587,16 +606,23 @@ static __global__ void lightning_indexer_kernel_lanes(
                     sum = sum + __shfl_xor_sync(0xFFFFFFFF, sum, off, WARP_SIZE);
                 }
                 sum = (sum > 0.0f) ? sum : 0.0f;
-                score += sum * w_shared[t][h];
-            }
-            if (t == l) {
-                out = score;
+                score[pass] += sum * w_shared[t][h];
             }
         }
+#pragma unroll
+        for (int pass = 0; pass < N_PASSES; ++pass) {
+            if (t == l) {
+                out[pass] = score[pass];
+            }
+        }
+    }
+
+#pragma unroll
+    for (int pass = 0; pass < N_PASSES; ++pass) {
+        const int i_kv = blockIdx.x*K_VECS_PER_BLOCK + pass*KEYS_PER_PASS + tid/LANES;
         if (l < n_batch && i_kv < n_kv) {
-            const half * m_base = (const half *) ((const char *) M + l*nbm1 + (i_stream%nem3)*nbm3);
             float * dst_base = (float *) ((char *) dst + l*nb1 + i_stream*nb3);
-            dst_base[i_kv] = out + __half2float(m_base[i_kv]);
+            dst_base[i_kv] = out[pass] + m_val[pass];
         }
     }
 }
