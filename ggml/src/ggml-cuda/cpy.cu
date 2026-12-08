@@ -3,6 +3,7 @@
 #include "cpy.cuh"
 #include "dequantize.cuh"
 #include "cpy-utils.cuh"
+#include "convert.cuh"
 #if defined(GGML_USE_MUSA) && defined(GGML_MUSA_MUDNN_COPY)
 #include "ggml-musa/mudnn.cuh"
 #endif // GGML_USE_MUSA && GGML_MUSA_MUDNN_COPY
@@ -527,6 +528,8 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
         {
             ggml_cuda_memcpy_2d_d2d(src1_ddc, ggml_nbytes(src0), src0_ddc, ggml_nbytes(src0), ggml_nbytes(src0), 1, main_stream);
         }
+    } else if ((src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_Q8_0) && src1->type == GGML_TYPE_F16 && contiguous_srcs) {
+        ggml_get_to_fp16_cuda(src0->type)(src0_ddc, (half *) src1_ddc, ne, main_stream);
     } else if (ggml_cuda_cpy_as_memcpy_2d(src0, src1, mc_width, mc_height, mc_spitch, mc_dpitch)) {
         ggml_cuda_memcpy_2d_d2d(src1_ddc, mc_dpitch, src0_ddc, mc_spitch, mc_width, mc_height, main_stream);
     } else if (src0->type == GGML_TYPE_F8_E4M3 && src1->type == GGML_TYPE_F8_E4M3) {

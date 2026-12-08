@@ -1298,6 +1298,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
     } else {
+        // flash attention converts a short quantized cache to f16 in full before it starts: cast it here instead, so the
+        // conversion runs beside the indexer rather than after it
+        static const bool kv_f16 = [] {
+            const char * env = getenv("LLAMA_QSA_KV_F16");
+            return env == nullptr || atoi(env) != 0;
+        }();
+        if (kv_f16 && cparams.flash_attn && n_tokens > 2 && k->ne[2] < 4096 && ggml_is_quantized(k->type) &&
+                ggml_is_quantized(v->type) && ggml_is_contiguous(k) && ggml_is_contiguous(v)) {
+            k = ggml_cast(ctx0, k, GGML_TYPE_F16);
+            v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+        }
+
         // the selection replaces the kq_mask: split it into the streams of the K view
         const int64_t n_stream = k->ne[3];
         GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
