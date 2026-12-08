@@ -2098,6 +2098,47 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_
 }
 
 
+// the ADD of the two halves of the qwen4exp ffn output, then the gated hc_post that reads it: [SCALE,] SIGMOID, SCALE, DSV4_HC_POST.
+// hc_post reads the two sources of the ADD and sums them itself
+static int ggml_cuda_try_fuse_add_hc_post(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * add = cgraph->nodes[i];
+    if (add->op != GGML_OP_ADD || i + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+
+    int ng = 0;
+    if (cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
+        ggml_cuda_can_fuse(cgraph, i + 1, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        ng = 3;
+    } else if (cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
+        ggml_cuda_can_fuse(cgraph, i + 1, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        ng = 2;
+    } else {
+        return 0;
+    }
+
+    ggml_tensor *       post = cgraph->nodes[i + 1 + ng];
+    const ggml_tensor * a    = add->src[0];
+    const ggml_tensor * b    = add->src[1];
+    if (post->src[0] != add || post->src[3] || add->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(a, add) || !ggml_are_same_shape(b, add) || !ggml_are_same_stride(a, b) || a->nb[0] != sizeof(float)) {
+        return 0;
+    }
+
+    ggml_op ops[5];
+    for (int k = 0; k < ng + 2; ++k) {
+        ops[k] = cgraph->nodes[i + k]->op;
+    }
+    const int n         = ng + 2;
+    const int outputs[] = { i + n - 1 };
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outputs, 1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outputs, 1)) {
+        return 0;
+    }
+
+    ggml_cuda_op_dsv4_hc_post(*cuda_ctx, post, ng == 3 ? cgraph->nodes[i + 1] : nullptr, cgraph->nodes[i + ng], add);
+    return n - 1;
+}
+
 // the nodes of a qwen linear-attention layer around its gated delta net that ggml_cuda_op_gated_delta_net_prep runs:
 // prep: CONT(TRANSPOSE(cols)), SSM_CONV, UNARY(SILU), the q, k, v VIEWs, RMS_NORM and SCALE of q and k, the VIEW of the raw
 // alpha, ADD(dt), UNARY(SOFTPLUS), MUL(a), RESHAPE, the VIEW of the raw beta, UNARY(SIGMOID)
@@ -2570,6 +2611,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (int n = ggml_cuda_try_fuse_hc_mix(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_add_hc_post(cuda_ctx, cgraph, i)) {
         return n;
     }
 

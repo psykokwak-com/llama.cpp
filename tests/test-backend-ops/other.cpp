@@ -1928,6 +1928,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const bool    gate_prescaled;
     const ggml_type type;
     const bool    merged;
+    const bool    add;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1935,7 +1936,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR7(type, n_embd, n_tokens, identity, gated, gate_prescaled, merged);
+        return VARS_TO_STR8(type, n_embd, n_tokens, identity, gated, gate_prescaled, merged, add);
     }
 
     // gated: post = 2*sigmoid(post/hc) if gate_prescaled, else post = 2*sigmoid(post) as qwen4exp builds it now, so backends can fuse the chain
@@ -1947,12 +1948,19 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         return type == GGML_TYPE_BF16 && gated ? 1e-4 : test_case::max_nmse_err();
     }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool gate_prescaled = true, ggml_type type = GGML_TYPE_F32, bool merged = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), gate_prescaled(gate_prescaled), type(type), merged(merged) {}
+    // add: x is the sum of two block outputs, as the qwen4exp ffn builds it, so backends can fuse the ADD
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool gate_prescaled = true, ggml_type type = GGML_TYPE_F32, bool merged = false,
+            bool add = false)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), gate_prescaled(gate_prescaled), type(type), merged(merged), add(add) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, type, n_embd, n_tokens);
         ggml_set_name(x, "x");
+        if (add) {
+            ggml_tensor * x2 = ggml_new_tensor_2d(ctx, type, n_embd, n_tokens);
+            ggml_set_name(x2, "x2");
+            x = ggml_add(ctx, x, x2);
+        }
 
         ggml_tensor * residual = ggml_new_tensor_3d(ctx, type, n_embd, hc, n_tokens);
         ggml_set_name(residual, "residual");
@@ -4272,6 +4280,9 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, false, true, false));
     test_cases.emplace_back(new test_dsv4_hc_post(2048, 21, true, true, false)); // Qwen4-35B-A3B prompt
     test_cases.emplace_back(new test_dsv4_hc_post(2048, 1, true, true, false));  // Qwen4-35B-A3B decode
+    test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_F32, false, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 5, true, true, false, GGML_TYPE_F32, false, true));
+    test_cases.emplace_back(new test_dsv4_hc_post(2048, 5, true, true, true,  GGML_TYPE_F32, false, true));
     for (bool identity : {false, true}) {
         for (bool gated : {false, true}) {
             test_cases.emplace_back(new test_dsv4_hc_post(31, 17, identity, gated, true, GGML_TYPE_BF16));

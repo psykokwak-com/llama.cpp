@@ -160,9 +160,11 @@ static __global__ void dsv4_hc_pre(
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
-template <bool has_comb, bool gated, typename T>
+// add: x is the sum x + x_add of the fused ADD that produced it
+template <bool has_comb, bool gated, typename T, bool add = false>
 static __global__ void dsv4_hc_post(
         const T * x,
+        const T * x_add,
         const T * residual,
         const T * post,
         const T * comb,
@@ -204,7 +206,12 @@ static __global__ void dsv4_hc_post(
         p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
     }
 
-    float sum = ggml_cuda_cast<float>(x[i0*sx0 + it*sx1]) * p;
+    float xv = ggml_cuda_cast<float>(x[i0*sx0 + it*sx1]);
+    if constexpr (add) {
+        xv = xv + ggml_cuda_cast<float>(x_add[i0*sx0 + it*sx1]);
+    }
+
+    float sum = xv * p;
     if constexpr (has_comb) {
         for (int64_t isrc = 0; isrc < hc; ++isrc) {
             sum += ggml_cuda_cast<float>(residual[i0*sr0 + isrc*sr1 + it*sr2]) * ggml_cuda_cast<float>(comb[idst*sc0 + isrc*sc1 + it*sc2]);
@@ -366,8 +373,10 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
 template <typename T>
 static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
-    const ggml_tensor * x        = dst->src[0];
+        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out, const ggml_tensor * add) {
+    GGML_ASSERT(add == nullptr || (add == dst->src[0] && gate_scale_out && dst->src[3] == nullptr));
+    const ggml_tensor * x        = add ? add->src[0] : dst->src[0];
+    const ggml_tensor * x_add    = add ? add->src[1] : nullptr;
     const ggml_tensor * residual = dst->src[1];
     const ggml_tensor * comb     = dst->src[3];
 
@@ -404,10 +413,11 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const dim3 grid_dims((nr + block_size - 1) / block_size, 1, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
-    auto kernel = comb ? (gated ? dsv4_hc_post<true,  true, T> : dsv4_hc_post<true,  false, T>)
+    auto kernel = add  ? dsv4_hc_post<false, true, T, true>
+                : comb ? (gated ? dsv4_hc_post<true,  true, T> : dsv4_hc_post<true,  false, T>)
                        : (gated ? dsv4_hc_post<false, true, T> : dsv4_hc_post<false, false, T>);
     ggml_cuda_kernel_launch(kernel, launch_params,
-            (const T *) x->data, (const T *) residual->data,
+            (const T *) x->data, x_add ? (const T *) x_add->data : nullptr, (const T *) residual->data,
             (const T *) post->data, comb ? (const T *) comb->data : nullptr, (T *) dst->data,
             n_embd, hc, n_tokens,
             nbx0 / sizeof(T), nbx1 / sizeof(T),
@@ -419,13 +429,13 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
-        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out) {
+        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out, const ggml_tensor * add) {
     switch (dst->type) {
         case GGML_TYPE_F32:
-            dsv4_hc_post_cuda<float>(ctx, dst, gate_scale_in, gate_scale_out);
+            dsv4_hc_post_cuda<float>(ctx, dst, gate_scale_in, gate_scale_out, add);
             break;
         case GGML_TYPE_BF16:
-            dsv4_hc_post_cuda<nv_bfloat16>(ctx, dst, gate_scale_in, gate_scale_out);
+            dsv4_hc_post_cuda<nv_bfloat16>(ctx, dst, gate_scale_in, gate_scale_out, add);
             break;
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
