@@ -4173,6 +4173,26 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
                 }
             }
             std::sort(roots.begin(), roots.end());
+            if (!roots.empty()) {
+                for (int r = 0; r < inner_join; ++r) {
+                    const ggml_tensor * node = cgraph->nodes[f + 1 + r];
+                    if (comp[r] != c || sub_find(r) != r || sub_size[r] != 1 || is_view(node)) {
+                        continue;
+                    }
+                    bool sourceless = true;
+                    for (int s = 0; s < GGML_MAX_SRC && sourceless; ++s) {
+                        if (node->src[s]) {
+                            const auto it = idx.find(node->src[s]);
+                            sourceless = (it == idx.end() || it->second <= f) && !written.count(base_of(node->src[s]));
+                        }
+                    }
+                    if (sourceless) {
+                        sub_parent[r] = roots[0];
+                        sub_size[roots[0]]++;
+                        sub_last[roots[0]] = std::max(sub_last[roots[0]], r);
+                    }
+                }
+            }
             for (const int root : roots) {
                 if (n_comp + n_extra >= max_streams) {
                     break;
