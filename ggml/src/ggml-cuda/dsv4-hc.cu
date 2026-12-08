@@ -439,8 +439,14 @@ static constexpr int HC_MIX_UP_E       = 8;
 static constexpr int HC_MIX_DOWN_ROWS  = 8;
 static constexpr int HC_MIX_MAX_TOKENS = 8;
 
+// exact int8 -> f32 without I2F: byte b+128 in the mantissa of 2^23, minus 2^23+128
 static __device__ __forceinline__ float hc_mix_dot4(const int q, const float4 v) {
-    return float(int8_t(q))*v.x + float(int8_t(q >> 8))*v.y + float(int8_t(q >> 16))*v.z + float(int8_t(q >> 24))*v.w;
+    const int   u  = q ^ 0x80808080;
+    const float w0 = __int_as_float(__byte_perm(u, 0x4B000000, 0x7650)) - 8388736.0f;
+    const float w1 = __int_as_float(__byte_perm(u, 0x4B000000, 0x7651)) - 8388736.0f;
+    const float w2 = __int_as_float(__byte_perm(u, 0x4B000000, 0x7652)) - 8388736.0f;
+    const float w3 = __int_as_float(__byte_perm(u, 0x4B000000, 0x7653)) - 8388736.0f;
+    return w0*v.x + w1*v.y + w2*v.z + w3*v.w;
 }
 
 // sums v over the lanes of the warp, lane l returns the sum of v[l]
@@ -462,8 +468,8 @@ static __device__ __forceinline__ float hc_mix_reduce_scatter(float (&v)[WARP_SI
 // A cluster of DSV4_HC blocks per HC_MIX_DOWN_ROWS rows of w_down, block s takes the K range of stream s and each warp a slice of it.
 // The dot products use x*w_norm, the norm of the stream scales them after the reduction.
 template <int nt>
-static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE) dsv4_hc_mix_down_f32(
-        const float * x, const float * w_norm, const char * w_down, float * xn, float * lo_inject, float * lo_act,
+static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix_down_f32(
+        const float * x, const float * w_norm, const char * w_down, float * rstd_out, float * lo_inject, float * lo_act,
         const int64_t sx1, const int64_t sx2, const int64_t sw1, const int n_rows, const int n_lo, const int64_t nb_down,
         const int64_t sl1, const float eps, const float scale, const float bias) {
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
@@ -557,22 +563,10 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE) dsv4_hc_mix_do
             sum += red[w][j];
             ss  += red[w][R*nt + t];
         }
-        cluster.map_shared_rank(&part[0][0], 0)[s*R*nt + j] = sum*rsqrtf(ss/n_embd + eps);
-    }
-    if (rg == 0) {
-#pragma unroll
-        for (int t = 0; t < nt; ++t) {
-            float ss = 0.0f;
-#pragma unroll
-            for (int w = 0; w < HC_MIX_NWARPS; ++w) {
-                ss += red[w][R*nt + t];
-            }
-            const float rstd = rsqrtf(ss/n_embd + eps);
-#pragma unroll
-            for (int k = 0; k < niter; ++k) {
-                const float4 a = xw[t][k];
-                *(float4 *) (xn + s*n_embd + t*DSV4_HC*n_embd + e0 + k*4*WARP_SIZE) = make_float4(a.x*rstd, a.y*rstd, a.z*rstd, a.w*rstd);
-            }
+        const float rstd = rsqrtf(ss/n_embd + eps);
+        cluster.map_shared_rank(&part[0][0], 0)[s*R*nt + j] = sum*rstd;
+        if (rg == 0 && j < nt) {
+            rstd_out[s*nt + j] = rstd;
         }
     }
 
@@ -596,16 +590,18 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE) dsv4_hc_mix_do
         }
     }
 #else
-    GGML_UNUSED_VARS(x, w_norm, w_down, xn, lo_inject, lo_act, sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
+    GGML_UNUSED_VARS(x, w_norm, w_down, rstd_out, lo_inject, lo_act, sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias);
     NO_DEVICE_CODE;
 #endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 }
 
 // One block per HC_MIX_UP_E positions: the gate rows of those positions in every stream, then the gated mean over the streams.
 // Warp w takes rows w, w + HC_MIX_NWARPS, ... so the values of lo_act that a lane reads serve all of its rows.
+// The normed stream is x*w_norm*rstd, with rstd from the down kernel.
 template <int nt>
-static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE) dsv4_hc_mix_up_f32(
-        const float * xn, const float * lo_act, const char * w_up, float * dst, const int64_t nb_up, const int64_t sd1, const float scale) {
+static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix_up_f32(
+        const float * x, const float * w_norm, const float * rstd, const float * lo_act, const char * w_up, float * dst,
+        const int64_t sx1, const int64_t sx2, const int64_t sw1, const int64_t nb_up, const int64_t sd1, const float scale) {
     constexpr int n_embd = HC_MIX_N_EMBD;
     constexpr int n_lo   = HC_MIX_N_LO;
     constexpr int E      = HC_MIX_UP_E;
@@ -613,10 +609,12 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE) dsv4_hc_mix_up
     constexpr int rpw    = nrows/HC_MIX_NWARPS;
     constexpr int niter  = n_lo/(4*WARP_SIZE);
     constexpr int nthr   = HC_MIX_NWARPS*WARP_SIZE;
+    constexpr int nl4    = nt*n_lo/4;
+    constexpr int nlv    = (nl4 + nthr - 1)/nthr;
     static_assert(rpw*nt <= WARP_SIZE, "one reduced value per lane");
     static_assert(E*nt <= nthr, "one thread per output");
 
-    __shared__ float ls[nt*n_lo];
+    __shared__ float4 ls[nl4];
     __shared__ float gs[nrows*nt];
 
     const int warp = threadIdx.x / WARP_SIZE;
@@ -640,26 +638,35 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE) dsv4_hc_mix_up
             d[i][k] = __half2float(wr[4*k].d);
         }
     }
+    float wn[DSV4_HC];
+    if (to < nt) {
+#pragma unroll
+        for (int s = 0; s < DSV4_HC; ++s) {
+            wn[s] = w_norm[s*sw1 + e0 + el];
+        }
+    }
 
     ggml_cuda_pdl_sync();
 
-    float lv[(nt*n_lo + nthr - 1)/nthr];
+    float4 lv[nlv];
 #pragma unroll
-    for (int j = 0; j < (nt*n_lo + nthr - 1)/nthr; ++j) {
+    for (int j = 0; j < nlv; ++j) {
         const int idx = threadIdx.x + j*nthr;
-        lv[j] = idx < nt*n_lo ? lo_act[idx] : 0.0f;
+        if (idx < nl4) {
+            lv[j] = ((const float4 *) lo_act)[idx];
+        }
     }
     float xr[DSV4_HC];
     if (to < nt) {
 #pragma unroll
         for (int s = 0; s < DSV4_HC; ++s) {
-            xr[s] = xn[s*n_embd + e0 + el + to*DSV4_HC*n_embd];
+            xr[s] = x[s*sx1 + to*sx2 + e0 + el]*wn[s]*rstd[s*nt + to];
         }
     }
 #pragma unroll
-    for (int j = 0; j < (nt*n_lo + nthr - 1)/nthr; ++j) {
+    for (int j = 0; j < nlv; ++j) {
         const int idx = threadIdx.x + j*nthr;
-        if (idx < nt*n_lo) {
+        if (idx < nl4) {
             ls[idx] = lv[j];
         }
     }
@@ -674,7 +681,7 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE) dsv4_hc_mix_up
     for (int k = 0; k < niter; ++k) {
 #pragma unroll
         for (int t = 0; t < nt; ++t) {
-            const float4 a = *(const float4 *) (ls + t*n_lo + k*4*WARP_SIZE + 4*lane);
+            const float4 a = ls[(t*n_lo + k*4*WARP_SIZE)/4 + lane];
 #pragma unroll
             for (int i = 0; i < rpw; ++i) {
                 v[i*nt + t] += d[i][k]*hc_mix_dot4(q[i][k], a);
@@ -712,7 +719,7 @@ bool ggml_cuda_hc_mix_supported(const int device, const int64_t n_embd, const in
 #if !defined(GGML_USE_HIP)
 template <int nt>
 static void hc_mix_launch(ggml_backend_cuda_context & ctx, const float * x, const float * w_norm, const char * w_down, const char * w_up,
-        float * xn, float * lo_inject, float * lo_act, float * dst,
+        float * rstd, float * lo_inject, float * lo_act, float * dst,
         const int64_t sx1, const int64_t sx2, const int64_t sw1, const int n_rows, const int n_lo, const int64_t nb_down, const int64_t nb_up,
         const int64_t sl1, const int64_t sd1, const float eps, const float scale, const float bias, const float pre_scale) {
     const cudaStream_t stream = ctx.stream();
@@ -741,11 +748,12 @@ static void hc_mix_launch(ggml_backend_cuda_context & ctx, const float * x, cons
     cfg.stream           = stream;
     cfg.attrs            = attrs;
     cfg.numAttrs         = nattrs;
-    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kdown, x, w_norm, w_down, xn, lo_inject, lo_act,
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kdown, x, w_norm, w_down, rstd, lo_inject, lo_act,
             sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias));
 
     const ggml_cuda_kernel_launch_params params(dim3(HC_MIX_N_EMBD/HC_MIX_UP_E, 1, 1), dim3(HC_MIX_NWARPS*WARP_SIZE, 1, 1), 0, stream);
-    ggml_cuda_kernel_launch(dsv4_hc_mix_up_f32<nt>, params, (const float *) xn, (const float *) lo_act, w_up, dst, nb_up, sd1, pre_scale);
+    ggml_cuda_kernel_launch(dsv4_hc_mix_up_f32<nt>, params, x, w_norm, (const float *) rstd, (const float *) lo_act, w_up, dst,
+            sx1, sx2, sw1, nb_up, sd1, pre_scale);
 }
 #endif // !defined(GGML_USE_HIP)
 
@@ -760,7 +768,6 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor
     const ggml_tensor * w_down = mm_down->src[0];
     const ggml_tensor * w_up   = mm_up->src[0];
 
-    const int64_t n_embd = x->ne[0];
     const int64_t nt     = x->ne[2];
     const int     n_rows = w_down->ne[1];
     const int     n_lo   = w_up->ne[0];
@@ -776,12 +783,12 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int64_t sl1 = scale->nb[1] / sizeof(float);
     const int64_t sd1 = pre->nb[1] / sizeof(float);
 
-    ggml_cuda_pool_alloc<float> xn(ctx.pool(), DSV4_HC*n_embd*nt);
+    ggml_cuda_pool_alloc<float> rstd(ctx.pool(), DSV4_HC*nt);
     ggml_cuda_pool_alloc<float> lo(ctx.pool(), n_lo*nt);
 
 #define HC_MIX_CASE(n) \
     case n: hc_mix_launch<n>(ctx, (const float *) x->data, (const float *) w_norm->data, (const char *) w_down->data, (const char *) w_up->data, \
-            xn.get(), (float *) scale->data, lo.get(), (float *) pre->data, sx1, sx2, sw1, n_rows, n_lo, w_down->nb[1], w_up->nb[1], \
+            rstd.get(), (float *) scale->data, lo.get(), (float *) pre->data, sx1, sx2, sw1, n_rows, n_lo, w_down->nb[1], w_up->nb[1], \
             sl1, sd1, eps, sc, bias, pre_scale); break;
 
     switch (nt) {
