@@ -1458,12 +1458,17 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             n_miss += c.n_miss;
         }
         GGML_LOG_INFO("%s: src1 q8_1 reuse: %lld hits, %lld quantizations\n", __func__, (long long) n_hit, (long long) n_miss);
+        GGML_LOG_INFO("%s: src1 q8_1 prefill: %lld hits, %lld fills\n", __func__,
+            (long long) q8_1_registry.n_hit, (long long) q8_1_registry.n_fill);
     }
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
     ggml_cuda_destroy_h2d_staging(this);
     ggml_cuda_moe_router_free(*this);
+    for (void * p : q8_1_registry.chunks) {
+        CUDA_CHECK(cudaFree(p));
+    }
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -3574,7 +3579,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
             static const bool src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_REUSE");
             static const bool branch_src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_BRANCH_Q8_1_REUSE");
+            static const bool q8_1_prefill_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_PREFILL");
             cuda_ctx->src1_cache_release();
+            cuda_ctx->q8_1_registry.reset();
+            cuda_ctx->q8_1_registry.enabled = !src1_cache_disabled && !q8_1_prefill_disabled;
             ggml_cuda_moe_router_reset(*cuda_ctx);
             cuda_ctx->hoisted_nodes.clear();
             cuda_ctx->deferred_reduction = {};
@@ -3695,6 +3703,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         ggml_cuda_moe_router_invalidate(*cuda_ctx, cgraph->nodes[k]);
                     }
                 }
+                cuda_ctx->q8_1_registry.commit();
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -3730,11 +3739,15 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 cuda_ctx->src1_cache().enabled = src1_cache_on;
+                cuda_ctx->q8_1_registry.cgraph = cgraph;
+                cuda_ctx->q8_1_registry.node   = i;
                 bool ok = (node->op == GGML_OP_CUSTOM && ggml_cuda_op_internal(*cuda_ctx, node, cgraph, i))
                     || ggml_cuda_compute_forward(*cuda_ctx, node);
                 record_inner(i, i);
                 cuda_ctx->src1_cache().enabled = false;
+                cuda_ctx->q8_1_registry.cgraph = nullptr;
                 cuda_ctx->src1_cache_invalidate_if_written(node);
+                cuda_ctx->q8_1_registry.commit();
                 ggml_cuda_moe_router_invalidate(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -3757,6 +3770,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 concurrent_event           = nullptr;
             }
             cuda_ctx->src1_cache_release();
+            cuda_ctx->q8_1_registry.reset();
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }

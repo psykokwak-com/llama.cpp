@@ -1843,6 +1843,17 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
     }
 }
 
+int ggml_cuda_mmq_few_src1_cache_layout(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst, const int cc, size_t * nbytes) {
+    if (mmq_few_use_wmma(cc) || src0->type == GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+            src0->ne[0] % QK_K != 0 || !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc)) {
+        return -1;
+    }
+    const int64_t nunits = src0->ne[0] / QK_K;
+    const int     ncg    = mmq_few_ncg(src1->ne[1]);
+    *nbytes = size_t(src1->ne[2])*src1->ne[3]*nunits*ncg*MMQ_FEW_Q8_1_INT4*sizeof(int4);
+    return mmq_few_ds_layout(src0->type) == MMQ_Q8_1_DS_LAYOUT_DS4 ? GGML_CUDA_Q8_1_MMQ_FEW_DS4 : GGML_CUDA_Q8_1_MMQ_FEW_D4;
+}
+
 // Min. number of src1 columns (MUL_MAT_ID: tokens) for the few-row MMQ, 0 if it is not used for this type, GPU and row length.
 // fp4: NVFP4 with 4-bit src1 (only when requested, see mmq_few_use_fp4).
 static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const int64_t ne00, const bool has_ids, const bool fp4) {

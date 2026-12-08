@@ -11,6 +11,7 @@
 #include "mmvf.cuh"
 #include "mmvq.cuh"
 #include "mmvq-f32.cuh"
+#include "quantize.cuh"
 
 #include <cctype>
 #include <cstring>
@@ -431,6 +432,59 @@ static bool ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
         default:
             GGML_ABORT("fatal error");
     }
+}
+
+static int ggml_cuda_mul_mat_src1_cache_layout(const ggml_backend_cuda_context & ctx, const ggml_tensor * mm, size_t * nbytes) {
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];
+    if (!ggml_is_quantized(src0->type) || src1->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || ggml_get_src_scale(mm, 0) != nullptr ||
+            ggml_cuda_op_mul_mat_use_fwht(mm) || ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+        return -1;
+    }
+    const int     cc        = ggml_cuda_info().devices[ctx.device].cc;
+    const int     warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+    const int64_t ne11      = src1->ne[1];
+    if (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, mm, cc)) {
+        return ggml_cuda_mmq_few_src1_cache_layout(src0, src1, mm, cc, nbytes);
+    }
+    if (ggml_cuda_should_use_mmvf(src0, src1->type, mm->type, cc, warp_size, ne11, /*mul_mat_id =*/ false, src1->ne[2]*src1->ne[3]) ||
+            ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false) ||
+            ggml_cuda_should_use_mmvq_f32(src0, src1, mm, cc) || !ggml_cuda_should_use_mmvq(src0->type, cc, ne11)) {
+        return -1;
+    }
+    *nbytes = size_t(src1->ne[3])*src1->ne[2]*ne11*GGML_PAD(src1->ne[0], MATRIX_ROW_PADDING)*sizeof(block_q8_1)/QK8_1;
+    return GGML_CUDA_Q8_1_MMVQ;
+}
+
+void * ggml_cuda_q8_1_prefill(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, const int i0, const ggml_tensor * t, const unsigned layouts, int * layout,
+        const int64_t view_ne0) {
+    if (!ctx.q8_1_registry.enabled || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->data == nullptr) {
+        return nullptr;
+    }
+    const int i1 = std::min(cgraph->n_nodes, i0 + 512);
+    for (int j = i0; j < i1; ++j) {
+        const ggml_tensor * mm   = cgraph->nodes[j];
+        const ggml_tensor * src1 = mm->src[1];
+        if (mm->op != GGML_OP_MUL_MAT || src1 == nullptr || src1->data != t->data || src1->type != t->type) {
+            continue;
+        }
+        const bool same = memcmp(src1->ne, t->ne, sizeof(t->ne)) == 0 && memcmp(src1->nb, t->nb, sizeof(t->nb)) == 0;
+        const bool view = view_ne0 > 0 && src1->ne[0] == view_ne0 && ggml_is_contiguous(src1) && ggml_nelements(src1) == ggml_nelements(t);
+        if (!same && !view) {
+            continue;
+        }
+        size_t nbytes = 0;
+        const int l = ggml_cuda_mul_mat_src1_cache_layout(ctx, mm, &nbytes);
+        if (l < 0) {
+            continue;
+        }
+        if ((ggml_cuda_q8_1_layout_bit(l) & layouts) == 0) {
+            return nullptr;
+        }
+        *layout = l;
+        return ctx.q8_1_registry.add(src1, l, nbytes);
+    }
+    return nullptr;
 }
 
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue, cuBLASLt fp8 fold or cuBLAS alpha),

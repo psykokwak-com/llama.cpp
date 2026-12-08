@@ -218,6 +218,112 @@ struct ggml_cuda_src1_cache {
     }
 };
 
+// q8_1 copies of F32 tensors that the kernel producing the tensor wrote, shared by all streams.
+// The buffers come from chunks that live as long as the context, so a copy stays valid on every stream until the graph ends.
+struct ggml_cuda_q8_1_registry {
+    struct entry {
+        const void * data;
+        size_t       nbytes;
+        int64_t      ne[GGML_MAX_DIMS];
+        size_t       nb[GGML_MAX_DIMS];
+        int          layout;
+        void       * ptr;
+        size_t       size;
+        bool         pending;
+    };
+
+    static constexpr size_t chunk_size = 4u << 20;
+
+    bool                enabled = false;
+    const ggml_cgraph * cgraph  = nullptr; // the graph being evaluated and the node of the running producer
+    int                 node    = -1;
+    std::vector<entry>  entries;
+    std::vector<void *> chunks;
+    size_t              chunk   = 0;
+    size_t              used    = 0;
+    int64_t             n_fill  = 0;
+    int64_t             n_hit   = 0;
+
+    void reset() {
+        entries.clear();
+        chunk = 0;
+        used  = 0;
+    }
+
+    void * alloc(size_t size) {
+        size = GGML_PAD(size, 256);
+        if (size > chunk_size) {
+            return nullptr;
+        }
+        if (chunk < chunks.size() && used + size > chunk_size) {
+            ++chunk;
+            used = 0;
+        }
+        if (chunk == chunks.size()) {
+            void * p = nullptr;
+            CUDA_CHECK(cudaMalloc(&p, chunk_size));
+            chunks.push_back(p);
+        }
+        void * p = (char *) chunks[chunk] + used;
+        used += size;
+        return p;
+    }
+
+    void * add(const ggml_tensor * t, int layout, size_t size) {
+        void * p = alloc(size);
+        if (p == nullptr) {
+            return nullptr;
+        }
+        entry e;
+        e.data   = t->data;
+        e.nbytes = ggml_nbytes(t);
+        memcpy(e.ne, t->ne, sizeof(e.ne));
+        memcpy(e.nb, t->nb, sizeof(e.nb));
+        e.layout  = layout;
+        e.ptr     = p;
+        e.size    = size;
+        e.pending = true;
+        entries.push_back(e);
+        n_fill++;
+        return p;
+    }
+
+    void * find(const ggml_tensor * t, int layout, size_t size) {
+        for (const entry & e : entries) {
+            if (e.data == t->data && e.layout == layout && e.size >= size &&
+                    memcmp(e.ne, t->ne, sizeof(e.ne)) == 0 && memcmp(e.nb, t->nb, sizeof(e.nb)) == 0) {
+                n_hit++;
+                return e.ptr;
+            }
+        }
+        return nullptr;
+    }
+
+    void invalidate_if_written(const ggml_tensor * node) {
+        if (entries.empty() || !node->data) {
+            return;
+        }
+        const char * nlo = (const char *) node->data;
+        const char * nhi = nlo + ggml_nbytes(node);
+        for (size_t k = 0; k < entries.size();) {
+            const entry & e = entries[k];
+            const char * lo = (const char *) e.data;
+            const char * hi = lo + e.nbytes;
+            if (!e.pending && nlo < hi && lo < nhi) {
+                entries.erase(entries.begin() + k);
+            } else {
+                ++k;
+            }
+        }
+    }
+
+    void commit() {
+        for (entry & e : entries) {
+            e.pending = false;
+        }
+    }
+};
+
 struct ggml_cuda_moe_router_state;
 
 struct ggml_cuda_deferred_reduction {
@@ -340,10 +446,13 @@ struct ggml_backend_cuda_context {
         return src1_caches[curr_stream_no];
     }
 
+    ggml_cuda_q8_1_registry q8_1_registry;
+
     void src1_cache_invalidate_if_written(const ggml_tensor * node) {
         for (ggml_cuda_src1_cache & c : src1_caches) {
             c.invalidate_if_written(node);
         }
+        q8_1_registry.invalidate_if_written(node);
     }
 
     void src1_cache_release() {
@@ -378,7 +487,17 @@ struct ggml_backend_cuda_context {
 static inline void * ggml_cuda_src1_cache_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int layout, size_t nbytes, bool * hit) {
     ggml_cuda_src1_cache & c = ctx.src1_cache();
     *hit = false;
-    if (!c.enabled || !ggml_is_contiguous(src1) || src1->type != GGML_TYPE_F32) {
+    if (!ggml_is_contiguous(src1) || src1->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    if (ctx.q8_1_registry.enabled) {
+        void * p = ctx.q8_1_registry.find(src1, layout, nbytes);
+        if (p) {
+            *hit = true;
+            return p;
+        }
+    }
+    if (!c.enabled) {
         return nullptr;
     }
     if (c.src1 == src1 && c.data == src1->data && c.layout == layout && c.size >= nbytes && c.pool == &ctx.pool() &&
