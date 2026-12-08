@@ -3742,7 +3742,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
-               }
+                }
+            }
+            if (is_concurrent_event_active) {
+                GGML_ASSERT(concurrent_event && concurrent_event->join_node == nullptr);
+                cuda_ctx->curr_stream_no = 0;
+                for (int s = 1; s <= concurrent_event->n_streams; ++s) {
+                    CUDA_CHECK(cudaEventRecord(concurrent_event->join_events[s - 1],
+                                               cuda_ctx->stream(cuda_ctx->device, s)));
+                    CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), concurrent_event->join_events[s - 1]));
+                }
+                is_concurrent_event_active = false;
+                concurrent_event           = nullptr;
             }
             cuda_ctx->src1_cache_release();
 
@@ -4051,6 +4062,9 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
                     break;
                 }
             }
+            if (join < 0 && merged == 0 && end == n) {
+                join = n;
+            }
         }
         if (join < 0) {
             continue;
@@ -4058,7 +4072,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         // the fused gated delta net runs its prep nodes, so the branches join before them; its short branches (the state
         // gathers, the beta/alpha matmul) still hide behind the long one
         bool gdn_join = false;
-        if (cgraph->nodes[join]->op == GGML_OP_GATED_DELTA_NET && !ggml_cuda_fusion_disabled()) {
+        if (join < n && cgraph->nodes[join]->op == GGML_OP_GATED_DELTA_NET && !ggml_cuda_fusion_disabled()) {
             const int first = ggml_cuda_gdn_prep_first(cuda_ctx->device, cgraph, join);
             if (first > f + 1) {
                 join     = first;
@@ -4131,7 +4145,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         if (comp_size[1] < (gdn_join ? 1 : min_branch)) {
             if (debug) {
                 fprintf(stderr, "graph_opt: fork %d %s (%s) -> join %d %s: %d branches, sizes %d %d, skipped\n", f, fork->name, ggml_op_name(fork->op),
-                        join, cgraph->nodes[join]->name, n_comp, comp_size[0], comp_size[1]);
+                        join, join < n ? cgraph->nodes[join]->name : "<end>", n_comp, comp_size[0], comp_size[1]);
             }
             continue;
         }
@@ -4293,7 +4307,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
 
         const int n_streams = std::min(n_comp + n_extra, max_streams);
         for (int r = 0; r < nr; ++r) {
-            comp[r] = std::min(comp[r], n_streams - 1);
+            comp[r] = n_extra == 0 ? (comp[r] % n_streams) : std::min(comp[r], n_streams - 1);
         }
 
         // a gather that the lightning indexer reads through is never written or read, so it needs no pinning
@@ -4332,7 +4346,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         if (pinned > max_pinned) {
             if (debug) {
                 fprintf(stderr, "graph_opt: fork %d %s (%s) -> join %d %s: pins %.1f MiB (largest %s %s [%lld,%lld]), skipped\n", f, fork->name,
-                        ggml_op_name(fork->op), join, cgraph->nodes[join]->name, pinned/1048576.0, pin_max->name, ggml_op_name(pin_max->op),
+                        ggml_op_name(fork->op), join, join < n ? cgraph->nodes[join]->name : "<end>", pinned/1048576.0, pin_max->name, ggml_op_name(pin_max->op),
                         (long long) pin_max->ne[0], (long long) pin_max->ne[1]);
             }
             continue;
@@ -4370,7 +4384,8 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             }
         }
 
-        ggml_tensor * join_node = cgraph->nodes[join];
+        ggml_tensor * join_node = join < n ? cgraph->nodes[join] : nullptr;
+        ggml_tensor * dep_node  = join < n ? join_node : order.back();
         ggml_cuda_concurrent_event event(n_streams);
         event.join_node = join_node;
         event.untouched = skipped;
@@ -4393,19 +4408,19 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             event.branch_last[node]    = c < n_comp && inner_bound[c] >= 0 && order_r[r] < inner_bound[c] ? bound_node[c] : last[c];
             event.original_order.push_back(node);
 
-            if (!untouched(base_of(node))) {
-                params->add_alloc_dep(params->user_data, node, join_node);
+            if (node != dep_node && !untouched(base_of(node))) {
+                params->add_alloc_dep(params->user_data, node, dep_node);
             }
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                if (node->src[s] && !untouched(base_of(node->src[s]))) {
-                    params->add_alloc_dep(params->user_data, node->src[s], join_node);
+                if (node->src[s] && node->src[s] != dep_node && !untouched(base_of(node->src[s]))) {
+                    params->add_alloc_dep(params->user_data, node->src[s], dep_node);
                 }
             }
         }
 
         if (debug) {
             fprintf(stderr, "graph_opt: fork %d %s (%s) -> join %d %s (%s): %d nodes, %d branches\n", f, fork->name, ggml_op_name(fork->op),
-                    join, join_node->name, ggml_op_name(join_node->op), nr, n_comp);
+                    join, join_node ? join_node->name : "<end>", join_node ? ggml_op_name(join_node->op) : "END", nr, n_comp);
         }
         GGML_ASSERT(events.find(fork) == events.end());
         events.emplace(fork, std::move(event));

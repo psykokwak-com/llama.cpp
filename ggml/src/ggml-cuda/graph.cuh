@@ -152,9 +152,10 @@ struct ggml_cuda_concurrent_event {
 
         // get join_node's memory range to exclude from overlap checking.
         // multiple nodes can use join_node's buffer; we synchronize on the join node.
-        const ggml_tensor * join_t     = join_node->view_src ? join_node->view_src : join_node;
-        const int64_t       join_start = (int64_t) join_t->data;
-        const int64_t       join_end   = join_start + ggml_nbytes(join_t);
+        const bool          has_join   = join_node != nullptr;
+        const ggml_tensor * join_t     = has_join ? (join_node->view_src ? join_node->view_src : join_node) : nullptr;
+        const int64_t       join_start = has_join ? (int64_t) join_t->data : 0;
+        const int64_t       join_end   = has_join ? join_start + ggml_nbytes(join_t) : 0;
 
         for (const auto & [tensor, stream] : stream_mapping) {
             // a view writes nothing
@@ -166,7 +167,7 @@ struct ggml_cuda_concurrent_event {
             const int64_t       t_end   = t_start + ggml_nbytes(t);
 
             // skip tensors that overlap with join_node's buffer.
-            if ((t_start <= join_start && join_start < t_end) || (join_start <= t_start && t_start < join_end)) {
+            if (has_join && ((t_start <= join_start && join_start < t_end) || (join_start <= t_start && t_start < join_end))) {
                 continue;
             }
 
@@ -190,7 +191,7 @@ struct ggml_cuda_concurrent_event {
             if (is_view(tensor) || untouched.count(tensor)) {
                 continue;
             }
-            if ((t_start <= join_start && join_start < t_end) || (join_start <= t_start && t_start < join_end)) {
+            if (has_join && ((t_start <= join_start && join_start < t_end) || (join_start <= t_start && t_start < join_end))) {
                 continue;
             }
 
