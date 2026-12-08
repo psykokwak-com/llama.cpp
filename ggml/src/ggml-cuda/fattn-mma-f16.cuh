@@ -1233,6 +1233,42 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 };
 #endif // defined(TURING_MMA_AVAILABLE)
 
+// A sparse K/V range without a listed key: the partial result of a fully masked tile, without loading Q or K/V.
+template<int DV, int ncols1, int ncols2, int nwarps, bool needs_fixup, bool is_fixup>
+static __device__ __forceinline__ void flash_attn_ext_f16_empty_tile(
+        float2 * const __restrict__ dstk,
+        float2 * const __restrict__ dstk_fixup,
+        const uint3 ne01,
+        const int ne02,
+        const int gqa_ratio,
+        const int jt,
+        const int zt_gqa) {
+    static_assert(needs_fixup != is_fixup, "an empty range is only a part of a tile");
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int ncols     = ncols1*ncols2;
+    constexpr int nthreads  = nwarps*warp_size;
+    const int tid = threadIdx.y*warp_size + threadIdx.x;
+
+    float2 * dstk_fixup_meta = dstk_fixup + (is_fixup ? gridDim.x + blockIdx.x : blockIdx.x)*ncols;
+    for (int jc = tid; jc < ncols; jc += nthreads) {
+        dstk_fixup_meta[jc] = make_float2(-FLT_MAX/2.0f, 0.0f);
+    }
+
+    if (is_fixup) {
+        return;
+    }
+    for (int i = tid; i < ncols*(DV/2); i += nthreads) {
+        const int jc_dst = i / (DV/2);
+        const int k      = i % (DV/2);
+        const int j_dst  = jc_dst / ncols2;
+        const int c_dst  = jc_dst % ncols2;
+        if ((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= gqa_ratio)) {
+            continue;
+        }
+        dstk[((jt*ncols1 + j_dst)*ne02 + c_dst)*(DV/2) + k] = make_float2(0.0f, 0.0f);
+    }
+}
+
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool bias_indexed, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, typename T_K, typename T_V>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 * const __restrict__ Q_f2,
@@ -1860,7 +1896,7 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                     const int j_dst = jc_dst / ncols2;
                     const int c_dst = jc_dst % ncols2;
 
-                    if (!is_fixup && ((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= gqa_ratio))) {
+                    if ((ncols1 > 1 && jt*ncols1 + j_dst >= int(ne01.z)) || (ncols2 > 1 && zt_gqa*ncols2 + c_dst >= gqa_ratio)) {
                         continue;
                     }
 
@@ -2111,6 +2147,9 @@ static __global__ void flash_attn_ext_f16(
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
                 (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
                  ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);
+        } else if (use_sparse && kb0_stop <= kb0_start && !sinks_f) {
+            constexpr bool needs_fixup = true;
+            flash_attn_ext_f16_empty_tile<DV, ncols1, ncols2, nwarps, needs_fixup, is_fixup>(dstk, dst_meta, ne01, ne02, gqa_ratio, jt, zt_gqa);
         } else {
             constexpr bool needs_fixup = true; // CUDA block is missing the beginning of a tile.
             flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
@@ -2162,6 +2201,10 @@ static __global__ void flash_attn_ext_f16(
 
     constexpr bool is_fixup = true; // Last index writes its data to fixup buffer to avoid data races with other blocks.
     constexpr bool needs_fixup = false;
+    if (use_sparse && kb0_stop <= kb0_start) {
+        flash_attn_ext_f16_empty_tile<DV, ncols1, ncols2, nwarps, needs_fixup, is_fixup>(dstk, dst_meta, ne01, ne02, gqa_ratio, jt, zt_gqa);
+        return;
+    }
     flash_attn_ext_f16_process_tile<DKQ, DV, ncols1, ncols2, nwarps, use_logit_softcap, bias_indexed, V_is_K_view, use_sparse, needs_fixup, is_fixup, T_K, T_V>
         (Q_f2, K_h2, V_h2, mask_h, indices, sinks_f, dstk, dst_meta, scale, slope, logit_softcap,
          ne01, ne02, gqa_ratio, ne11, s01, s02, s11, stride_V, s31, head_bias, jt, zt_gqa, kb0_rot, kb0_rot + kb0_stop - kb0_start, kb0_max);

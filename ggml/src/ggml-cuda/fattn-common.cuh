@@ -636,24 +636,57 @@ static __global__ void flash_attn_stream_k_fixup_uniform(
         rowsum  = tmp.y;
     }
 
-    // Combine with all previous blocks in this tile.
-    for (int bidx = b_last - 1; bidx >= b_first; --bidx) {
-        const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
+    constexpr int nwarps = (D + WARP_SIZE - 1)/WARP_SIZE;
+    __shared__ int    live_bidx[D];
+    __shared__ float2 live_meta[D];
+    __shared__ int    warp_live[nwarps];
+    const int lane = tid % WARP_SIZE;
+    const int warp = tid / WARP_SIZE;
 
-        const float2 tmp = dst_fixup[(nblocks_stream_k + bidx)*ncols + jc];
+    for (int chunk_last = b_last - 1; chunk_last >= b_first; chunk_last -= D) {
+        const int    bidx = chunk_last - tid;
+        const float2 tmp  = bidx >= b_first ? dst_fixup[(nblocks_stream_k + bidx)*ncols + jc] : make_float2(-FLT_MAX/2.0f, 0.0f);
+        const bool   live = tmp.x != -FLT_MAX/2.0f || tmp.y != 0.0f;
 
-        const float max_val_new = fmaxf(max_val, tmp.x);
+        const int warp_lanes = D - warp*WARP_SIZE < WARP_SIZE ? D - warp*WARP_SIZE : WARP_SIZE;
+        const unsigned int ballot = __ballot_sync(warp_lanes == WARP_SIZE ? 0xFFFFFFFFu : (1u << warp_lanes) - 1u, live);
+        if (lane == 0) {
+            warp_live[warp] = __popc(ballot);
+        }
+        __syncthreads();
+        int pos = __popc(ballot & ((1u << lane) - 1u));
+        int n_live = 0;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            pos    += w < warp ? warp_live[w] : 0;
+            n_live += warp_live[w];
+        }
+        if (live) {
+            live_bidx[pos] = bidx;
+            live_meta[pos] = tmp;
+        }
+        __syncthreads();
 
-        const float diff_val = max_val - max_val_new;
-        const float diff_add = tmp.x   - max_val_new;
+#pragma unroll 4
+        for (int i = 0; i < n_live; ++i) {
+            const float dst_add = dst_fixup_data[live_bidx[i]*ncols*D + jc*D + tid];
 
-        const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
-        const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
+            const float2 tmp = live_meta[i];
 
-        dst_val = scale_val*dst_val + scale_add*dst_add;
-        rowsum  = scale_val*rowsum  + scale_add*tmp.y;
+            const float max_val_new = fmaxf(max_val, tmp.x);
 
-        max_val = max_val_new;
+            const float diff_val = max_val - max_val_new;
+            const float diff_add = tmp.x   - max_val_new;
+
+            const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
+            const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
+
+            dst_val = scale_val*dst_val + scale_add*dst_add;
+            rowsum  = scale_val*rowsum  + scale_add*tmp.y;
+
+            max_val = max_val_new;
+        }
+        __syncthreads();
     }
 
     // Write back final result:
@@ -741,23 +774,25 @@ static __global__ void flash_attn_stream_k_fixup_general(
             continue;
         }
 
-        const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
-
         const float2 tmp = dst_fixup[(gridDim.x + bidx)*ncols + jc];
 
-        // Scale the current and new value accumulators depending on the max. values.
-        const float max_val_new = fmaxf(max_val, tmp.x);
+        if (tmp.x != -FLT_MAX/2.0f || tmp.y != 0.0f) {
+            const float dst_add = dst_fixup_data[bidx*ncols*D + jc*D + tid];
 
-        const float diff_val = max_val - max_val_new;
-        const float diff_add = tmp.x   - max_val_new;
+            // Scale the current and new value accumulators depending on the max. values.
+            const float max_val_new = fmaxf(max_val, tmp.x);
 
-        const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
-        const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
+            const float diff_val = max_val - max_val_new;
+            const float diff_add = tmp.x   - max_val_new;
 
-        dst_val = scale_val*dst_val + scale_add*dst_add;
-        rowsum  = scale_val*rowsum  + scale_add*tmp.y;
+            const float scale_val = diff_val >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_val) : 0.0f;
+            const float scale_add = diff_add >= SOFTMAX_FTZ_THRESHOLD ? expf(diff_add) : 0.0f;
 
-        max_val = max_val_new;
+            dst_val = scale_val*dst_val + scale_add*dst_add;
+            rowsum  = scale_val*rowsum  + scale_add*tmp.y;
+
+            max_val = max_val_new;
+        }
 
         // If this block started in a previous tile we are done and don't need to combine additional partial results.
         if (fastmodulo(kbc, fd_iter_k) == 0 || fastdiv(kbc, fd_iter_k) < uint32_t(tile_kbc0)) {
