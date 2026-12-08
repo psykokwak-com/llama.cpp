@@ -4150,7 +4150,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
                 comp[r] = comp_of_root.emplace(find(r), (int) comp_of_root.size()).first->second;
             }
         }
-        const int n_comp = (int) comp_of_root.size();
+        int n_comp = (int) comp_of_root.size();
         if (n_comp < 2) {
             continue;
         }
@@ -4174,6 +4174,53 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             if (comp[r] < 0) {
                 const auto it = comp_of_root.find(find(r));
                 comp[r] = it == comp_of_root.end() ? 0 : it->second;
+            }
+        }
+
+        // GDN forks: run shared-src1 matmuls small-first on stream 1 for PDL, src1 cache reuse, and no starvation
+        std::vector<int> merged_sub;
+        if (gdn_join && n_comp >= 2) {
+            std::vector<size_t> mm_bytes(n_comp, 0);
+            std::vector<const ggml_tensor *> mm_src1(n_comp, nullptr);
+            for (int r = 0; r < nr; ++r) {
+                const ggml_tensor * node = cgraph->nodes[f + 1 + r];
+                if (node->op == GGML_OP_MUL_MAT && node->src[0] && node->src[1]) {
+                    mm_bytes[comp[r]] += ggml_nbytes(node->src[0]);
+                    if (!mm_src1[comp[r]]) {
+                        mm_src1[comp[r]] = node->src[1];
+                    }
+                }
+            }
+            std::vector<int> perm(n_comp);
+            for (int c = 0; c < n_comp; ++c) {
+                perm[c] = c;
+            }
+            std::stable_sort(perm.begin(), perm.end(), [&](int a, int b) {
+                const bool ma = mm_bytes[a] > 0;
+                const bool mb = mm_bytes[b] > 0;
+                if (ma != mb) {
+                    return ma;
+                }
+                return mm_bytes[a] < mm_bytes[b];
+            });
+            std::vector<int> inv(n_comp);
+            for (int i = 0; i < n_comp; ++i) {
+                inv[perm[i]] = i;
+            }
+            for (int r = 0; r < nr; ++r) {
+                comp[r] = inv[comp[r]];
+            }
+            if (n_comp >= 3 && mm_src1[perm[0]] != nullptr && mm_src1[perm[0]] == mm_src1[perm[1]]) {
+                merged_sub.assign(nr, 0);
+                for (int r = 0; r < nr; ++r) {
+                    if (comp[r] == 1) {
+                        comp[r] = 0;
+                        merged_sub[r] = 1;
+                    } else if (comp[r] > 1) {
+                        comp[r] -= 1;
+                    }
+                }
+                n_comp -= 1;
             }
         }
 
@@ -4378,11 +4425,14 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         order.reserve(nr);
         for (int k = 0; k < n_streams; ++k) {
             const int c = k < n_extra ? n_comp + k : k - n_extra;
-            for (int r = 0; r < nr; ++r) {
-                if (comp[r] == c) {
-                    order.push_back(cgraph->nodes[f + 1 + r]);
-                    order_comp.push_back(c);
-                    order_r.push_back(r);
+            const int npass = (!merged_sub.empty() && c == 0) ? 2 : 1;
+            for (int pass = 0; pass < npass; ++pass) {
+                for (int r = 0; r < nr; ++r) {
+                    if (comp[r] == c && (npass == 1 || merged_sub[r] == pass)) {
+                        order.push_back(cgraph->nodes[f + 1 + r]);
+                        order_comp.push_back(c);
+                        order_r.push_back(r);
+                    }
                 }
             }
         }
