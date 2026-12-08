@@ -3254,6 +3254,18 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
         }
     };
 
+    const auto record_inner = [&](int i0, int i1) {
+        if (!is_concurrent_event_active || concurrent_event->inner_record.empty()) {
+            return;
+        }
+        for (int k = i0; k <= i1; ++k) {
+            const auto it = concurrent_event->inner_record.find(cgraph->nodes[k]);
+            if (it != concurrent_event->inner_record.end()) {
+                CUDA_CHECK(cudaEventRecord(it->second.second, cuda_ctx->stream(cuda_ctx->device, it->second.first)));
+            }
+        }
+    };
+
     while (!graph_evaluated_or_captured) {
         // Only perform the graph execution if CUDA graphs are not enabled, or we are capturing the graph.
         // With the use of CUDA graphs, the execution will be performed by the graph launch.
@@ -3370,11 +3382,22 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 prev_i = i;
 
+                if (is_concurrent_event_active) {
+                    const auto w = concurrent_event->inner_wait.find(node);
+                    if (w != concurrent_event->inner_wait.end()) {
+                        for (cudaEvent_t ev : w->second) {
+                            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx->stream(), ev));
+                        }
+                    }
+                }
+
                 if (ggml_cuda_is_view_or_noop(node) || cuda_ctx->is_hoisted(node)) {
+                    record_inner(i, i);
                     continue;
                 }
 
                 if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    record_inner(i, i);
                     continue;
                 }
 
@@ -3410,6 +3433,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 src1_cache.enabled = false;
                 if (nodes_to_skip == 0 && cuda_ctx->is_hoisted(node)) {
+                    record_inner(i, i);
                     continue;
                 }
                 for (int k = i; k <= i + nodes_to_skip && src1_cache.src1; ++k) {
@@ -3430,6 +3454,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
+                    record_inner(i, i + nodes_to_skip);
                     i += nodes_to_skip;
                     continue;
                 }
@@ -3452,6 +3477,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 src1_cache.enabled = !src1_cache_disabled && !is_concurrent_event_active && node->op == GGML_OP_MUL_MAT;
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                record_inner(i, i);
                 src1_cache.enabled = false;
                 src1_cache.invalidate_if_written(node);
                 if (!ok) {
@@ -3669,6 +3695,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
     static const int  max_rows   = getenv("GGML_CUDA_GRAPH_OPT_MAX_ROWS") ? atoi(getenv("GGML_CUDA_GRAPH_OPT_MAX_ROWS")) : 64;
     static const size_t max_pinned = (getenv("GGML_CUDA_GRAPH_OPT_MAX_PIN_MB") ? atoi(getenv("GGML_CUDA_GRAPH_OPT_MAX_PIN_MB")) : 8) * size_t(1048576);
     static const bool cache_join = !getenv("GGML_CUDA_GRAPH_OPT_CACHE_JOIN") || atoi(getenv("GGML_CUDA_GRAPH_OPT_CACHE_JOIN")) != 0;
+    static const bool inner_split = !getenv("GGML_CUDA_GRAPH_OPT_INNER") || atoi(getenv("GGML_CUDA_GRAPH_OPT_INNER")) != 0;
 
     const auto is_view = [](const ggml_tensor * t) { return ggml_cuda_concurrent_event::is_view(t); };
     const auto base_of = [](const ggml_tensor * t) { return t->view_src ? t->view_src : t; };
@@ -3835,12 +3862,144 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             }
             continue;
         }
-        const int n_streams = std::min(n_comp, max_streams);
         for (int r = 0; r < nr; ++r) {
             if (comp[r] < 0) {
                 const auto it = comp_of_root.find(find(r));
                 comp[r] = it == comp_of_root.end() ? 0 : it->second;
             }
+        }
+
+        // in a branch that holds several readers of the fork, the chains that meet only at its inner join get streams of their own
+        struct inner_edge { int last; int wait; int stream; };
+        std::vector<inner_edge> inner;
+        std::vector<int> inner_bound(n_comp, -1);
+        int n_extra = 0;
+        for (int c = 0; inner_split && c < n_comp && n_comp + n_extra < max_streams; ++c) {
+            std::vector<int> bit(nr, -1);
+            int n_bits = 0;
+            for (int r = 0; r < nr; ++r) {
+                if (comp[r] == c && reader[r + 1] >= 0 && n_bits < 64) {
+                    bit[r] = n_bits++;
+                }
+            }
+            if (n_bits < 2) {
+                continue;
+            }
+            const uint64_t all_c = n_bits == 64 ? ~uint64_t(0) : (uint64_t(1) << n_bits) - 1;
+            std::vector<uint64_t> reach_c(nr, 0);
+            std::unordered_map<const ggml_tensor *, uint64_t> written_reach_c;
+            int inner_join = -1;
+            for (int r = 0; r < nr && inner_join < 0; ++r) {
+                if (comp[r] != c) {
+                    continue;
+                }
+                const ggml_tensor * node = cgraph->nodes[f + 1 + r];
+                uint64_t b = bit[r] >= 0 ? uint64_t(1) << bit[r] : 0;
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (!node->src[s]) {
+                        continue;
+                    }
+                    const auto it = idx.find(node->src[s]);
+                    if (it != idx.end() && it->second > f && it->second < f + 1 + r && comp[it->second - f - 1] == c) {
+                        b |= reach_c[it->second - f - 1];
+                    }
+                    const auto wr = cache_join ? written_reach_c.find(base_of(node->src[s])) : written_reach_c.end();
+                    if (wr != written_reach_c.end()) {
+                        b |= wr->second;
+                    }
+                }
+                reach_c[r] = b;
+                if (cache_join && !is_view(node) && node->view_src && written.count(node->view_src)) {
+                    written_reach_c[node->view_src] |= b;
+                }
+                if (b == all_c && bit[r] < 0 && !is_view(node)) {
+                    inner_join = r;
+                }
+            }
+            if (inner_join < 0) {
+                continue;
+            }
+
+            std::vector<int> sub_parent(inner_join);
+            for (int r = 0; r < inner_join; ++r) {
+                sub_parent[r] = r;
+            }
+            const auto sub_find = [&](int x) {
+                while (sub_parent[x] != x) {
+                    sub_parent[x] = sub_parent[sub_parent[x]];
+                    x             = sub_parent[x];
+                }
+                return x;
+            };
+            std::unordered_map<const ggml_tensor *, int> sub_touch;
+            for (int r = 0; r < inner_join; ++r) {
+                if (comp[r] != c) {
+                    continue;
+                }
+                const auto touch = [&](const ggml_tensor * t) {
+                    const auto it = idx.find(t);
+                    if (it != idx.end() && it->second > f && it->second < f + 1 + inner_join && comp[it->second - f - 1] == c) {
+                        const int a = sub_find(r), b = sub_find(it->second - f - 1);
+                        sub_parent[std::max(a, b)] = std::min(a, b);
+                    }
+                    if (written.count(base_of(t))) {
+                        const auto ins = sub_touch.emplace(base_of(t), r);
+                        if (!ins.second) {
+                            const int a = sub_find(r), b = sub_find(ins.first->second);
+                            sub_parent[std::max(a, b)] = std::min(a, b);
+                        }
+                    }
+                };
+                const ggml_tensor * node = cgraph->nodes[f + 1 + r];
+                touch(node);
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (node->src[s]) {
+                        touch(node->src[s]);
+                    }
+                }
+            }
+            std::unordered_map<int, int> sub_size;
+            std::unordered_map<int, int> sub_last;
+            for (int r = 0; r < inner_join; ++r) {
+                if (comp[r] == c && !is_view(cgraph->nodes[f + 1 + r])) {
+                    sub_size[sub_find(r)]++;
+                    sub_last[sub_find(r)] = r;
+                }
+            }
+            int primary = -1;
+            for (const auto & [root, size] : sub_size) {
+                if (primary < 0 || size > sub_size[primary] || (size == sub_size[primary] && root < primary)) {
+                    primary = root;
+                }
+            }
+            std::vector<int> roots;
+            for (const auto & [root, size] : sub_size) {
+                if (root != primary && size >= min_branch) {
+                    roots.push_back(root);
+                }
+            }
+            std::sort(roots.begin(), roots.end());
+            for (const int root : roots) {
+                if (n_comp + n_extra >= max_streams) {
+                    break;
+                }
+                const int stream = n_comp + n_extra++;
+                for (int r = 0; r < inner_join; ++r) {
+                    if (comp[r] == c && sub_find(r) == root) {
+                        comp[r] = stream;
+                    }
+                }
+                inner.push_back({sub_last[root], inner_join, stream});
+                inner_bound[c] = inner_join;
+                if (debug) {
+                    fprintf(stderr, "graph_opt:   inner split %d nodes %s .. %s -> stream %d, joins at %s\n", sub_size[root],
+                            cgraph->nodes[f + 1 + root]->name, cgraph->nodes[f + 1 + sub_last[root]]->name, stream + 1, cgraph->nodes[f + 1 + inner_join]->name);
+                }
+            }
+        }
+
+        const int n_streams = std::min(n_comp + n_extra, max_streams);
+        for (int r = 0; r < nr; ++r) {
             comp[r] = std::min(comp[r], n_streams - 1);
         }
 
@@ -3872,19 +4031,37 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             continue;
         }
 
-        // the branches one after the other, each in its original order
+        // the branches one after the other, each in its original order, the inner chains before the branches that wait for them
         std::vector<ggml_tensor *> order;
         std::vector<int>           order_comp;
+        std::vector<int>           order_r;
         order.reserve(nr);
-        for (int c = 0; c < n_streams; ++c) {
+        for (int k = 0; k < n_streams; ++k) {
+            const int c = k < n_extra ? n_comp + k : k - n_extra;
             for (int r = 0; r < nr; ++r) {
                 if (comp[r] == c) {
                     order.push_back(cgraph->nodes[f + 1 + r]);
                     order_comp.push_back(c);
+                    order_r.push_back(r);
                 }
             }
         }
         GGML_ASSERT((int) order.size() == nr);
+
+        std::vector<const ggml_tensor *> inner_last_node(inner.size());
+        std::vector<const ggml_tensor *> inner_wait_node(inner.size());
+        for (size_t e = 0; e < inner.size(); ++e) {
+            inner_last_node[e] = cgraph->nodes[f + 1 + inner[e].last];
+            inner_wait_node[e] = cgraph->nodes[f + 1 + inner[e].wait];
+        }
+        // a fusion in a branch must not reach past its inner join
+        std::vector<const ggml_tensor *> bound_node(n_comp, nullptr);
+        for (int r = 0; r < nr; ++r) {
+            const int c = comp[r];
+            if (c < n_comp && inner_bound[c] >= 0 && r < inner_bound[c]) {
+                bound_node[c] = cgraph->nodes[f + 1 + r];
+            }
+        }
 
         ggml_tensor * join_node = cgraph->nodes[join];
         ggml_cuda_concurrent_event event(n_streams);
@@ -3893,11 +4070,19 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         for (int r = 0; r < nr; ++r) {
             last[order_comp[r]] = order[r];
         }
+        for (size_t e = 0; e < inner.size(); ++e) {
+            cudaEvent_t ev;
+            CUDA_CHECK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+            event.inner_record[inner_last_node[e]] = { inner[e].stream + 1, ev };
+            event.inner_wait[inner_wait_node[e]].push_back(ev);
+            event.inner_pairs.emplace_back(comp[inner[e].wait] + 1, inner[e].stream + 1);
+        }
         for (int r = 0; r < nr; ++r) {
             ggml_tensor * node = order[r];
+            const int c = order_comp[r];
             cgraph->nodes[f + 1 + r] = node;
-            event.stream_mapping[node] = order_comp[r] + 1;
-            event.branch_last[node]    = last[order_comp[r]];
+            event.stream_mapping[node] = c + 1;
+            event.branch_last[node]    = c < n_comp && inner_bound[c] >= 0 && order_r[r] < inner_bound[c] ? bound_node[c] : last[c];
             event.original_order.push_back(node);
 
             params->add_alloc_dep(params->user_data, node, join_node);

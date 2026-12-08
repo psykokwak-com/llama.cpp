@@ -98,6 +98,11 @@ struct ggml_cuda_concurrent_event {
 
     const ggml_tensor * join_node;
 
+    // a chain split off inside a branch: its last node records an event that the branch waits for at the inner join
+    std::unordered_map<const ggml_tensor *, std::pair<int, cudaEvent_t>> inner_record;
+    std::unordered_map<const ggml_tensor *, std::vector<cudaEvent_t>>    inner_wait;
+    std::vector<std::pair<int, int>>                                     inner_pairs; // (waiting stream, recording stream)
+
     ggml_cuda_concurrent_event() = default;
 
     ggml_cuda_concurrent_event(const ggml_cuda_concurrent_event &) = delete;
@@ -120,8 +125,12 @@ struct ggml_cuda_concurrent_event {
     , stream_mapping(std::move(other.stream_mapping))
     , original_order(std::move(other.original_order))
     , branch_last(std::move(other.branch_last))
-    , join_node(other.join_node) {
+    , join_node(other.join_node)
+    , inner_record(std::move(other.inner_record))
+    , inner_wait(std::move(other.inner_wait))
+    , inner_pairs(std::move(other.inner_pairs)) {
         other.fork_event = nullptr;
+        other.inner_record.clear();
     }
 
     // 1. check if any branches write to overlapping memory ranges (except the join node)
@@ -215,7 +224,8 @@ struct ggml_cuda_concurrent_event {
                     continue;
                 }
 
-                if (it->second != stream) {
+                if (it->second != stream &&
+                        std::find(inner_pairs.begin(), inner_pairs.end(), std::make_pair(stream, it->second)) == inner_pairs.end()) {
                     dependent_srcs = true;
                     break;
                 }
@@ -237,6 +247,9 @@ struct ggml_cuda_concurrent_event {
             if (e != nullptr) {
                 CUDA_CHECK(cudaEventDestroy(e));
             }
+        }
+        for (const auto & [node, rec] : inner_record) {
+            CUDA_CHECK(cudaEventDestroy(rec.second));
         }
     }
 };
