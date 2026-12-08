@@ -224,72 +224,92 @@ static __device__ __forceinline__ void topk_moe_select(float (&wt)[experts_per_t
         output_weights[i] = 0.f;
     }
 
+    // bit i of removed: the expert of slot i is already selected, it counts as -INFINITY
+    static_assert(experts_per_thread <= 32, "removed holds one bit per slot");
+    uint32_t removed = 0;
+
     ggml_cuda_pdl_lc();
-    for (int k = 0; k < n_expert_used; k++) {
-        float max_val    = wt[0];
-        int   max_expert = threadIdx.x;
+    // the slot of output_weights is the unrolled kb, so that the arrays stay in registers
+#pragma unroll
+    for (int kb = 0; kb < experts_per_thread; kb++) {
+        if (kb * warp_size >= n_expert_used) {
+            break;
+        }
+        for (int kk = 0; kk < warp_size && kb * warp_size + kk < n_expert_used; kk++) {
+            const int k = kb * warp_size + kk;
 
-        if constexpr (has_bias) {
-            float max_val_s = selection_wt[0];
+            float max_val;
+            int   max_expert = threadIdx.x;
+
+            if constexpr (has_bias) {
+                max_val         = wt[0];
+                float max_val_s = (removed & 1) ? -INFINITY : selection_wt[0];
 
 #pragma unroll
-            for (int i = 1; i < experts_per_thread; i++) {
-                const int expert = threadIdx.x + i * warp_size;
-                if ((n_experts % warp_size == 0 || expert < n_experts) && selection_wt[i] > max_val_s) {
-                    max_val    = wt[i];
-                    max_val_s  = selection_wt[i];
-                    max_expert = expert;
+                for (int i = 1; i < experts_per_thread; i++) {
+                    const int   expert = threadIdx.x + i * warp_size;
+                    const float val_s  = ((removed >> i) & 1) ? -INFINITY : selection_wt[i];
+                    if ((n_experts % warp_size == 0 || expert < n_experts) && val_s > max_val_s) {
+                        max_val    = wt[i];
+                        max_val_s  = val_s;
+                        max_expert = expert;
+                    }
                 }
+
+#pragma unroll
+                for (int mask = warp_size / 2; mask > 0; mask /= 2) {
+                    const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
+                    const float val_s  = ggml_cuda_shfl_xor(max_val_s, mask, warp_size);
+                    const int   expert = ggml_cuda_shfl_xor(max_expert, mask, warp_size);
+                    if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
+                        max_val    = val;
+                        max_val_s  = val_s;
+                        max_expert = expert;
+                    }
+                }
+            } else {
+                max_val = (removed & 1) ? -INFINITY : wt[0];
+
+#pragma unroll
+                for (int i = 1; i < experts_per_thread; i++) {
+                    const int   expert = threadIdx.x + i * warp_size;
+                    const float val    = ((removed >> i) & 1) ? -INFINITY : wt[i];
+                    if ((n_experts % warp_size == 0 || expert < n_experts) && val > max_val) {
+                        max_val    = val;
+                        max_expert = expert;
+                    }
+                }
+
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+                // the largest value, then the lowest expert, as the float comparisons see them (adding 0 makes -0 and, with FTZ, denormals 0)
+                const uint32_t bits = __float_as_uint(__fadd_rn(max_val, 0.0f));
+                const uint32_t key  = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+                const uint32_t kmax = __reduce_max_sync(0xFFFFFFFF, key);
+                max_expert = (int) __reduce_min_sync(0xFFFFFFFF, key == kmax ? (uint32_t) max_expert : 0xFFFFFFFFu);
+                max_val    = __shfl_sync(0xFFFFFFFF, max_val, max_expert & (warp_size - 1), warp_size);
+#else
+#pragma unroll
+                for (int mask = warp_size / 2; mask > 0; mask /= 2) {
+                    const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
+                    const int   expert = ggml_cuda_shfl_xor(max_expert, mask, warp_size);
+                    if (val > max_val || (val == max_val && expert < max_expert)) {
+                        max_val    = val;
+                        max_expert = expert;
+                    }
+                }
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
             }
 
-#pragma unroll
-            for (int mask = warp_size / 2; mask > 0; mask /= 2) {
-                const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
-                const float val_s  = ggml_cuda_shfl_xor(max_val_s, mask, warp_size);
-                const int   expert = ggml_cuda_shfl_xor(max_expert, mask, warp_size);
-                if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
-                    max_val    = val;
-                    max_val_s  = val_s;
-                    max_expert = expert;
-                }
+            if (kk == (int) threadIdx.x) {
+                output_weights[kb] = max_val;
             }
 
             if ((max_expert & (warp_size - 1)) == threadIdx.x) {
-                selection_wt[max_expert / warp_size] = -INFINITY;
-            }
-        } else {
-#pragma unroll
-            for (int i = 1; i < experts_per_thread; i++) {
-                const int expert = threadIdx.x + i * warp_size;
-                if ((n_experts % warp_size == 0 || expert < n_experts) && wt[i] > max_val) {
-                    max_val    = wt[i];
-                    max_expert = expert;
+                removed |= 1u << (max_expert / warp_size);
+                ids[k] = max_expert;
+                if (config.with_norm) {
+                    wt_sum += max_val;
                 }
-            }
-
-#pragma unroll
-            for (int mask = warp_size / 2; mask > 0; mask /= 2) {
-                const float val    = ggml_cuda_shfl_xor(max_val, mask, warp_size);
-                const int   expert = ggml_cuda_shfl_xor(max_expert, mask, warp_size);
-                if (val > max_val || (val == max_val && expert < max_expert)) {
-                    max_val    = val;
-                    max_expert = expert;
-                }
-            }
-
-            if ((max_expert & (warp_size - 1)) == threadIdx.x) {
-                wt[max_expert / warp_size] = -INFINITY;
-            }
-        }
-
-        if ((k & (warp_size - 1)) == threadIdx.x) {
-            output_weights[k / warp_size] = max_val;
-        }
-
-        if ((max_expert & (warp_size - 1)) == threadIdx.x) {
-            ids[k] = max_expert;
-            if (config.with_norm) {
-                wt_sum += max_val;
             }
         }
     }
