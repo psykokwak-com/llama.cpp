@@ -90,6 +90,7 @@ public:
     // sequence's first one, so a ubatch only ever appends to it. A sequence edit drops it from the stale
     // position on, or all of it for an edit at or before the first position, see mem_idx_stale.
     struct kpool_layout;
+    struct kpool_dev_buffers;
 
     const kpool_layout & kpool_layout_update();
     const kpool_layout & kpool_layout_get() const;
@@ -102,6 +103,24 @@ public:
     // Set when kpool_n_max() grew: the context must reserve its worst-case graph again.
     bool kpool_reserve_stale() const { return kpool_stale; }
     void kpool_reserve_done() { kpool_stale = false; }
+
+    // persistent device buffers for decode k-pool inputs (pool_cells, pool_idxs, pool_mask), allocated once per context
+    bool kpool_dev_get(
+            ggml_backend_t backend,
+            uint32_t       n_pool,
+            uint32_t       n_tokens,
+            ggml_type      mask_type,
+            ggml_tensor *& dev_pool_cells,
+            ggml_tensor *& dev_pool_idxs,
+            ggml_tensor *& dev_pool_mask);
+
+    bool kpool_dev_matches(
+            ggml_backend_t backend,
+            uint32_t       n_pool,
+            uint32_t       n_tokens,
+            ggml_type      mask_type) const;
+
+    kpool_dev_buffers * kpool_dev_get_raw() const { return kpool_dev.get(); }
 
     // The pooled keys persist in the idx cache across batches. A sequence edit can regroup the pools
     // from some position on, which stales every pooled key at or after it. POS_CLEAN means none.
@@ -129,8 +148,9 @@ private:
 
     const std::unique_ptr<llama_kv_cache> mem_idx;
 
-    // unique_ptr because kpool_layout is incomplete here
-    std::unique_ptr<kpool_layout> kpool_lay;
+    // unique_ptr because kpool_layout / kpool_dev_buffers are incomplete here
+    std::unique_ptr<kpool_layout>      kpool_lay;
+    std::unique_ptr<kpool_dev_buffers> kpool_dev;
 
     // seq_id < 0 stales every sequence, p0 < 0 stales the sequence from its first position
     void mem_idx_stale_set(llama_seq_id seq_id, llama_pos p0);
@@ -154,6 +174,8 @@ public:
         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
+        // [n_embd, 1, n_pool] read in place, valid only when kpool_identity()
+        ggml_tensor * view_pooled(int64_t n_pool, int64_t kpool) const;
 
     private:
         friend class llama_memory_hybrid_idx_context;
@@ -163,7 +185,27 @@ public:
         ggml_context * ctx;
         ggml_tensor  * key_gate;
         ggml_tensor  * pooled;
+        ggml_tensor  * k_src;
+        int64_t        n_embd_pooled;
     };
+
+    // one sequence whose cells are 0..n-1 in position order: pool p is cells kpool*p .. kpool*p + kpool - 1
+    bool kpool_identity() const;
+
+    bool kpool_dev_get(
+            ggml_backend_t backend,
+            uint32_t       n_pool,
+            uint32_t       n_tokens,
+            ggml_type      mask_type,
+            ggml_tensor *& dev_pool_cells,
+            ggml_tensor *& dev_pool_idxs,
+            ggml_tensor *& dev_pool_mask) const;
+
+    bool kpool_dev_matches(
+            ggml_backend_t backend,
+            uint32_t       n_pool,
+            uint32_t       n_tokens,
+            ggml_type      mask_type) const;
 
     using slot_info_vec_t = llama_kv_cache::slot_info_vec_t;
 
@@ -215,7 +257,8 @@ public:
     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
     void set_input_kpool(ggml_tensor * pool_cells, ggml_tensor * pool_idxs, ggml_tensor * pool_mask, ggml_tensor * tail_idxs,
                          ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
-                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr) const;
+                         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos = nullptr,
+                         ggml_backend_t dev_backend = nullptr) const;
 
 private:
     llama_memory_hybrid_idx * mem = nullptr;
