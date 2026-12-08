@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -384,6 +385,17 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const 
     return std::make_unique<graph>(params);
 }
 
+// the Qwen4-35B-A3B DFlash2 drafter was trained on the mixed hc rows, the Flash-Next one accepts more drafts with the stream mean
+// the drafter can also ask for the mixed rows (dflash.target_feature_tap)
+// LLAMA_DFLASH2_HC_MEAN=1 forces the stream mean, =0 the mixed rows
+static bool hc_tap_stream_mean(llm_type type, bool tap_attn) {
+    static const int env = [] {
+        const char * e = getenv("LLAMA_DFLASH2_HC_MEAN");
+        return e != nullptr && *e != '\0' ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    return env >= 0 ? env == 1 : !tap_attn && type != LLM_TYPE_35B_A3B;
+}
+
 // DFlash drafters read the layer inputs as [n_embd, T] rows, so collapse the streams
 static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
     const int64_t n_embd = x->ne[0];
@@ -550,10 +562,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
-    for (int il = 0; il < n_layer; ++il) {
-        const bool tap_layer_inp = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+    const bool tap_mean = hc_tap_stream_mean(model.type, cparams.embeddings_layer_inp_attn);
 
-        if (tap_layer_inp && !cparams.embeddings_layer_inp_attn) {
+    for (int il = 0; il < n_layer; ++il) {
+        const bool tap = (size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il];
+
+        if (tap && tap_mean) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
             cb(res->t_layer_inp[il], "layer_inp", il);
             ggml_build_forward_expand(gf, res->t_layer_inp[il]);
@@ -572,7 +586,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 il);
         ggml_tensor * cur = attn_mix.cur;
 
-        if (tap_layer_inp && cparams.embeddings_layer_inp_attn) {
+        if (tap && !tap_mean) {
             res->t_layer_inp[il] = cur;
             cb(res->t_layer_inp[il], "layer_inp", il);
         }
