@@ -69,12 +69,6 @@ void ggml_cuda_internal_dflash2_conv_add_rms_norm_mul(
         bool                preload_prev,
         bool                alias_inputs);
 
-// Fused Layer-1 PLE gate + norm chain:
-//   query = rms_norm(hidden) * w_query
-//   s = sum_rows(key * query) * scale_s
-//   gate = sigmoid(sgn(s) * sqrt(clamp(|s|, clamp_min, clamp_max)))
-//   gated = v3 * gate
-//   norm_dst = rms_norm(gated) * w_conv
 void ggml_cuda_op_ple_gate_norm(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * hidden,
@@ -90,9 +84,6 @@ void ggml_cuda_op_ple_gate_norm(
         float               clamp_max,
         float               eps2);
 
-// Fused Layer-1 PLE conv state update + dilated causal conv + silu + residual adds:
-//   hist_dst = tail(concat(state, x_norm, dim=1))
-//   dst = hidden + (gated + silu(dw_conv_dil(concat(state, x_norm), w)))
 void ggml_cuda_op_ple_conv_silu_add(
         ggml_backend_cuda_context & ctx,
         const ggml_tensor * state,

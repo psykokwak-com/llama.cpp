@@ -25,7 +25,6 @@ struct llama_memory_hybrid_idx::kpool_dev_buffers {
     uint32_t                cap_tokens = 0;
     ggml_type               mask_type  = GGML_TYPE_COUNT;
 
-    // persistent host mirrors for incremental async uploads
     std::vector<int32_t>     h_cells;
     std::vector<int32_t>     h_idxs;
     std::vector<ggml_fp16_t> h_mask_f16;

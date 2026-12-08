@@ -3983,8 +3983,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         }
     }
 
-    // nodes strictly inside a fused subgraph never execute standalone; placing a fork on them creates a dead
-    // region that can hide the real fork at the subgraph's output (e.g. QSA on the last layer after out_ids crop)
+    // a fork on a fused interior node claims a dead region that hides the real fork at the subgraph's output
     std::vector<char> fused_interior(n, 0);
     if (!ggml_cuda_fusion_disabled()) {
         for (int i = 0; i < n; ++i) {

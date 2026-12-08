@@ -2082,7 +2082,7 @@ bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst, c
     return true;
 }
 
-// Fused PLE gate + norm chain (ncols = 2048, block = 512, matches rms_norm_f32 and reduce_row_f32 bit-for-bit).
+// bit-exact with the 512-thread rms_norm_f32 and reduce_row_f32
 static __global__ void __launch_bounds__(512) ple_gate_norm_f32(
         const float * hidden,
         const float * w_query,
@@ -2108,7 +2108,7 @@ static __global__ void __launch_bounds__(512) ple_gate_norm_f32(
     const int64_t row_off4 = ((int64_t) t * hc + h) * ncols4;
     const int64_t w_off4   = (int64_t) h * ncols4;
 
-    // Preload static weights before waiting on preceding kernel completion.
+    // only weights may be read before the PDL sync
     const float4 wq = ((const float4 *) w_query)[w_off4 + tid];
     const float4 wc = ((const float4 *) w_conv)[w_off4 + tid];
 
@@ -2121,53 +2121,48 @@ static __global__ void __launch_bounds__(512) ple_gate_norm_f32(
     __shared__ float s_sum[32];
     __shared__ float s_prod[ncols];
 
-    // 1. query = rms_norm(hidden) * w_query (matches rms_norm_f32<float, 512, 1, true, true>).
     float sq = 0.0f;
     sq += hx.x*hx.x + hx.y*hx.y + hx.z*hx.z + hx.w*hx.w;
     sq = block_reduce<block_reduce_method::SUM, 512>(sq, s_sum);
     const float sc1 = rsqrtf(sq / ncols + eps1);
 
-    float4 q = make_float4(sc1*hx.x, sc1*hx.y, sc1*hx.z, sc1*hx.w);
-    q.x *= wq.x;
-    q.y *= wq.y;
-    q.z *= wq.z;
-    q.w *= wq.w;
+    float4 query = make_float4(sc1*hx.x, sc1*hx.y, sc1*hx.z, sc1*hx.w);
+    query.x *= wq.x;
+    query.y *= wq.y;
+    query.z *= wq.z;
+    query.w *= wq.w;
 
-    // 2. sum_rows(key * query) matching reduce_row_f32 exact thread summation order (blockDim=512, num_unroll=8).
-    s_prod[4*tid + 0] = kx.x * q.x;
-    s_prod[4*tid + 1] = kx.y * q.y;
-    s_prod[4*tid + 2] = kx.z * q.z;
-    s_prod[4*tid + 3] = kx.w * q.w;
+    s_prod[4*tid + 0] = kx.x * query.x;
+    s_prod[4*tid + 1] = kx.y * query.y;
+    s_prod[4*tid + 2] = kx.z * query.z;
+    s_prod[4*tid + 3] = kx.w * query.w;
     __syncthreads();
 
     float dot = (((s_prod[tid] + s_prod[tid + 512]) + s_prod[tid + 1024]) + s_prod[tid + 1536]);
     dot = block_reduce<block_reduce_method::SUM, 512>(dot, s_sum);
 
-    // 3. gate = sigmoid(sgn(s) * sqrt(clamp(|s|, clamp_min, clamp_max)))
-    const float s   = dot * scale_s;
-    const float sgn = (s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f));
-    const float av  = fabsf(s);
-    const float cl  = av < clamp_min ? clamp_min : (av > clamp_max ? clamp_max : av);
-    const float mag = sqrtf(cl);
-    const float g   = 1.0f / (1.0f + expf(-(sgn * mag)));
+    const float s    = dot * scale_s;
+    const float sgn  = (s > 0.0f ? 1.0f : (s < 0.0f ? -1.0f : 0.0f));
+    const float av   = fabsf(s);
+    const float cl   = av < clamp_min ? clamp_min : (av > clamp_max ? clamp_max : av);
+    const float mag  = sqrtf(cl);
+    const float gate = 1.0f / (1.0f + expf(-(sgn * mag)));
 
-    // 4. gated = v3 * gate
-    const float4 gv = make_float4(vx.x * g, vx.y * g, vx.z * g, vx.w * g);
-    ((float4 *) gated_dst)[row_off4 + tid] = gv;
+    const float4 gated = make_float4(vx.x * gate, vx.y * gate, vx.z * gate, vx.w * gate);
+    ((float4 *) gated_dst)[row_off4 + tid] = gated;
 
-    // 5. normalized = rms_norm(gated) * w_conv (matches rms_norm_f32<float, 512, 1, true, true>).
     __syncthreads();
     float sq2 = 0.0f;
-    sq2 += gv.x*gv.x + gv.y*gv.y + gv.z*gv.z + gv.w*gv.w;
+    sq2 += gated.x*gated.x + gated.y*gated.y + gated.z*gated.z + gated.w*gated.w;
     sq2 = block_reduce<block_reduce_method::SUM, 512>(sq2, s_sum);
     const float sc2 = rsqrtf(sq2 / ncols + eps2);
 
-    float4 nv = make_float4(sc2*gv.x, sc2*gv.y, sc2*gv.z, sc2*gv.w);
-    nv.x *= wc.x;
-    nv.y *= wc.y;
-    nv.z *= wc.z;
-    nv.w *= wc.w;
-    ((float4 *) norm_dst)[row_off4 + tid] = nv;
+    float4 normed = make_float4(sc2*gated.x, sc2*gated.y, sc2*gated.z, sc2*gated.w);
+    normed.x *= wc.x;
+    normed.y *= wc.y;
+    normed.z *= wc.z;
+    normed.w *= wc.w;
+    ((float4 *) norm_dst)[row_off4 + tid] = normed;
 }
 
 void ggml_cuda_op_ple_gate_norm(
@@ -2199,8 +2194,7 @@ void ggml_cuda_op_ple_gate_norm(
         hc, eps1, scale_s, clamp_min, clamp_max, eps2);
 }
 
-// Fused PLE conv state save + dilated depthwise causal conv (kern=4) + SiLU + residual adds.
-// Matches mul_mat_vec_f_small_k FMA pair order bit-for-bit for decode (T <= 8, n_conv + T <= 20).
+// bit-exact with mul_mat_vec_f_small_k's per-type FMA order for T <= 8
 template <typename W_t>
 static __global__ void __launch_bounds__(64) ple_conv_silu_add_f32(
         const float * state,
@@ -2226,7 +2220,7 @@ static __global__ void __launch_bounds__(64) ple_conv_silu_add_f32(
         return;
     }
 
-    // Preload static 4-tap conv weights before PDL sync.
+    // only weights may be read before the PDL sync
     float w0, w1, w2, w3;
     if constexpr (std::is_same_v<W_t, nv_bfloat16>) {
 #if defined(GGML_USE_HIP)
@@ -2258,7 +2252,7 @@ static __global__ void __launch_bounds__(64) ple_conv_silu_add_f32(
 
     ggml_cuda_pdl_sync();
 
-    // Bank-conflict-free shared staging (20 x 64 = 5 KB) avoids local-memory stack spills on dynamic indexing.
+    // shared, not a per-thread array: dynamic indexing would spill that to local memory
     __shared__ float s_buf[20][64];
     const float * st_seq  = state    + (int64_t) seq * n_conv * C + c;
     const float * xn_seq  = x_norm   + (int64_t) seq * T * C + c;
@@ -2285,7 +2279,6 @@ static __global__ void __launch_bounds__(64) ple_conv_silu_add_f32(
         const float x3 = s_buf[t + 3 * dil][tid];
         float conv_val;
         if constexpr (std::is_same_v<W_t, float>) {
-            // Matches mul_mat_vec_f_small_k float4 path: fma(w3,x3, fma(w2,x2, fma(w1,x1, fma(w0,x0, 0)))).
             float v = 0.0f;
             v = fmaf(w0, x0, v);
             v = fmaf(w1, x1, v);
@@ -2293,7 +2286,6 @@ static __global__ void __launch_bounds__(64) ple_conv_silu_add_f32(
             v = fmaf(w3, x3, v);
             conv_val = v;
         } else {
-            // Matches mul_mat_vec_f_small_k bf16/f16 pair path: (s0 + 0) + (s1 + 0).
             float s0 = 0.0f;
             float s1 = 0.0f;
             s0 = fmaf(w0, x0, s0);

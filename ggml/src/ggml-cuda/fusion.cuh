@@ -41,5 +41,5 @@ const void * ggml_cuda_convert_lookup(const ggml_backend_cuda_context & ctx, con
 // -1 unless the prep nodes come right before the gated delta net at j
 int ggml_cuda_gdn_prep_first(int device, const ggml_cgraph * cgraph, int j);
 
-// number of nodes in a fused hc_mix starting at node i (RMS_NORM .. DSV4_HC_PRE), else 0
+// 0 unless a fused hc_mix starts at node i
 int ggml_cuda_hc_mix_len(int device, const ggml_cgraph * cgraph, int i);

@@ -104,7 +104,6 @@ public:
     bool kpool_reserve_stale() const { return kpool_stale; }
     void kpool_reserve_done() { kpool_stale = false; }
 
-    // persistent device buffers for decode k-pool inputs (pool_cells, pool_idxs, pool_mask), allocated once per context
     bool kpool_dev_get(
             ggml_backend_t backend,
             uint32_t       n_pool,

@@ -3058,8 +3058,7 @@ static int ggml_cuda_try_fuse_ple_gate_norm(ggml_backend_cuda_context * cuda_ctx
         ggml_cuda_tensors_overlap(m.norm_dst, m.w_query) || ggml_cuda_tensors_overlap(m.norm_dst, m.w_conv)) {
         return 0;
     }
-    // Each thread loads its (h, t, tid) elements of hidden/key/v3 into registers before writing gated/norm_dst,
-    // so exact same-base in-place aliasing (e.g., gallocr view-parent reuse) is safe; reject partial overlap.
+    // exact aliasing is safe: each thread reads its own hidden/key/v3 elements before writing gated/norm_dst
     const ggml_tensor * same_layout_ins[] = { m.hidden, m.key, m.v3 };
     for (const ggml_tensor * in : same_layout_ins) {
         if ((m.gated->data != in->data && ggml_cuda_tensors_overlap(m.gated, in)) ||
@@ -3240,8 +3239,7 @@ static int ggml_cuda_try_fuse_ple_conv(ggml_backend_cuda_context * cuda_ctx, con
         ggml_cuda_tensors_overlap(m.hist_dst, m.hidden)) {
         return 0;
     }
-    // Each thread (c, seq) loads x_norm/gated/hidden for its own (c, t, seq) before writing dst[c, t, seq],
-    // so exact in-place aliasing (e.g., gallocr aliasing add2 onto hidden or gated) is safe; reject partial overlap.
+    // exact aliasing is safe: each thread reads its own x_norm/gated/hidden elements before writing dst
     const ggml_tensor * same_layout_ins[] = { m.x_norm, m.gated, m.hidden };
     for (const ggml_tensor * in : same_layout_ins) {
         if (m.dst->data != in->data && ggml_cuda_tensors_overlap(m.dst, in)) {
