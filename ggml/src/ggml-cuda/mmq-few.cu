@@ -923,6 +923,7 @@ static __global__ void mul_mat_q_few(
     if (x_is_constant) {
         ggml_cuda_pdl_sync();
     }
+    ggml_cuda_pdl_lc();
 
     auto load_y = [&](y_frag_t (&yf)[ncg], const int iu) {
 #pragma unroll
@@ -980,8 +981,6 @@ static __global__ void mul_mat_q_few(
         ggml_cuda_syncwarp(); // the stage is overwritten in the next iteration
     }
     cp_async_wait_all();
-
-    ggml_cuda_pdl_lc();
 
     // reduce the sums over the warps as one flat array
     if (ksplit) {
