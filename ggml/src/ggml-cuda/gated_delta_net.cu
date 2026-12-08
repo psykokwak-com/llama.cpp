@@ -681,7 +681,10 @@ static constexpr int gdnp_dconv  = 4;
 static constexpr int gdnp_max_t  = 8;
 
 struct gdn_prep_args {
-    const float * cols;   int64_t cs1, cs2;
+    const float * win;    int64_t ws1, ws2;
+    const float * xin;    int64_t xs1, xs2;
+    float *       hist;   int64_t hs1, hs2;
+    int           h0;
     const float * conv_w;
     const float * beta;   int64_t sbh, sb1, sb2;
     const float * alpha;  int64_t sah, sa1, sa2;
@@ -759,7 +762,8 @@ gated_delta_net_prep_f32(const float * curr_state, float * state, const int H, c
         }
     }
 
-    const float * xs = p.cols + seq*p.cs2;
+    const float * ws = p.win + seq*p.ws2;
+    const float * xn = p.xin + seq*p.xs2;
     float xq[nx];
     float xk[nx];
     float xv[nx];
@@ -769,9 +773,10 @@ gated_delta_net_prep_f32(const float * curr_state, float * state, const int H, c
         xk[j] = 0.0f;
         xv[j] = 0.0f;
         if (j < T + gdnp_dconv - 1) {
-            xq[j] = xs[j*p.cs1 + ch_q];
-            xk[j] = xs[j*p.cs1 + ch_k];
-            xv[j] = xs[j*p.cs1 + ch_v];
+            const float * xr = j < gdnp_dconv - 1 ? ws + j*p.ws1 : xn + (j - (gdnp_dconv - 1))*p.xs1;
+            xq[j] = xr[ch_q];
+            xk[j] = xr[ch_k];
+            xv[j] = xr[ch_v];
         }
     }
 
@@ -796,6 +801,27 @@ gated_delta_net_prep_f32(const float * curr_state, float * state, const int H, c
             if (tid < gdnp_cols) {
                 const float yv = xv[t]*wv.x + xv[t + 1]*wv.y + xv[t + 2]*wv.z + xv[t + 3]*wv.w;
                 vs[t][tid] = ggml_cuda_op_silu_single(yv);
+            }
+        }
+    }
+    if (p.hist != nullptr) {
+        float *    hd  = p.hist + seq*p.hs2;
+        const bool own = t16 == blockIdx.z;
+        const bool sq  = own && h < p.H_k;
+        const bool sk  = own && (H >= 2*p.H_k ? h >= p.H_k && h < 2*p.H_k : h < p.H_k);
+#pragma unroll
+        for (int j = 0; j < nx; ++j) {
+            if (j >= p.h0 && j < T + gdnp_dconv - 1) {
+                float * hr = hd + (j - p.h0)*p.hs1;
+                if (sq) {
+                    hr[ch_q] = xq[j];
+                }
+                if (sk) {
+                    hr[ch_k] = xk[j];
+                }
+                if (tid < gdnp_cols) {
+                    hr[ch_v] = xv[j];
+                }
             }
         }
     }
@@ -1005,7 +1031,11 @@ bool ggml_cuda_gdn_prep_supported(const int device, const ggml_cuda_gdn_prep & m
         m.conv_w->ne[1] == C && (uintptr_t) m.conv_w->data % 16 == 0 &&
         f32_rows(m.beta) && f32_rows(m.alpha) && f32_rows(m.z) && f32_rows(m.out) &&
         f32_vec(m.dt, H) && f32_vec(m.a, H) && f32_vec(m.norm_w, S) &&
-        f32_rows(gdn->src[5]) && ggml_is_contiguous(gdn->src[5]);
+        f32_rows(gdn->src[5]) && ggml_is_contiguous(gdn->src[5]) &&
+        (m.win == nullptr || (f32_rows(m.win) && f32_rows(m.x) && m.win->ne[0] == C && m.win->ne[1] == gdnp_dconv - 1 &&
+            m.win->ne[2] == n_seqs && m.x->ne[0] == C && m.x->ne[1] == T && m.x->ne[2] == n_seqs)) &&
+        (m.tail == nullptr || (m.win != nullptr && f32_rows(m.tail->src[1]) && m.tail->src[1]->ne[0] == C &&
+            m.tail->src[1]->ne[1] >= 1 && m.tail->src[1]->ne[1] <= m.cols->ne[1] && m.tail->src[1]->ne[2] == n_seqs));
 #endif // defined(GGML_USE_HIP)
 }
 
@@ -1056,9 +1086,32 @@ void ggml_cuda_op_gated_delta_net_prep(ggml_backend_cuda_context & ctx, const gg
     const auto f = [](size_t nb) { return (int64_t) (nb / sizeof(float)); };
 
     gdn_prep_args p;
-    p.cols    = (const float *) m.cols->data;
-    p.cs1     = f(m.cols->nb[1]);
-    p.cs2     = f(m.cols->nb[2]);
+    if (m.win != nullptr) {
+        p.win = (const float *) m.win->data;
+        p.ws1 = f(m.win->nb[1]);
+        p.ws2 = f(m.win->nb[2]);
+        p.xin = (const float *) m.x->data;
+        p.xs1 = f(m.x->nb[1]);
+        p.xs2 = f(m.x->nb[2]);
+    } else {
+        p.win = (const float *) m.cols->data;
+        p.ws1 = f(m.cols->nb[1]);
+        p.ws2 = f(m.cols->nb[2]);
+        p.xin = p.win + (gdnp_dconv - 1)*p.ws1;
+        p.xs1 = p.ws1;
+        p.xs2 = p.ws2;
+    }
+    p.hist = nullptr;
+    p.hs1  = 0;
+    p.hs2  = 0;
+    p.h0   = 0;
+    if (m.tail != nullptr) {
+        const ggml_tensor * hd = m.tail->src[1];
+        p.hist = (float *) hd->data;
+        p.hs1  = f(hd->nb[1]);
+        p.hs2  = f(hd->nb[2]);
+        p.h0   = (int) (m.cols->ne[1] - hd->ne[1]);
+    }
     p.conv_w  = (const float *) m.conv_w->data;
     p.beta    = (const float *) m.beta->data;
     p.sbh     = f(m.beta->nb[1]);

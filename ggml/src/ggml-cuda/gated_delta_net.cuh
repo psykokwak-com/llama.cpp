@@ -46,6 +46,9 @@ void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml
 struct ggml_cuda_gdn_prep {
     ggml_tensor *       gdn     = nullptr;
     const ggml_tensor * cols    = nullptr; // the conv window then the new inputs, channels first
+    const ggml_tensor * win     = nullptr; // when cols is a concat the kernel runs: its conv window
+    const ggml_tensor * x       = nullptr; // and its new inputs
+    const ggml_tensor * tail    = nullptr; // the cpy of the last rows of cols into the conv state
     const ggml_tensor * conv_w  = nullptr;
     const ggml_tensor * rms_q   = nullptr;
     const ggml_tensor * scale_q = nullptr;
