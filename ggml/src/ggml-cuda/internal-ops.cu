@@ -1252,13 +1252,13 @@ static __global__ void dflash2_conv_f32_k2_vec4(
 // all reads finish before any write, so add_dst/mul_dst may alias hidden/dynamic/res
 template <int block_size, bool preload_prev, bool write_add>
 static __global__ void dflash2_conv_add_rms_norm_mul_f32_k2_vec4_small_t(
-        const float4 * __restrict__ hidden,
-        const float  * __restrict__ dynamic,
+        const float4 * hidden,
+        const float  * dynamic,
         const float4 * __restrict__ base,
-        const float4 * __restrict__ res,
+        const float4 * res,
         const float4 * __restrict__ w_norm,
-        float4       * __restrict__ add_dst,
-        float4       * __restrict__ mul_dst,
+        float4       * add_dst,
+        float4       * mul_dst,
         const int   H,
         const int   H4,
         const int   T,
@@ -1408,13 +1408,13 @@ static __global__ void dflash2_conv_add_rms_norm_mul_f32_k2_vec4_small_t(
 // bit-exact with norm.cu rms_norm_f32: same block_size and block_reduce<SUM, block_size> order
 template <int block_size, bool preload_prev, bool write_add, bool use_cluster>
 static __global__ void dflash2_conv_add_rms_norm_mul_f32_k2_vec4(
-        const float4 * __restrict__ hidden,
-        const float  * __restrict__ dynamic,
+        const float4 * hidden,
+        const float  * dynamic,
         const float4 * __restrict__ base,
-        const float4 * __restrict__ res,
+        const float4 * res,
         const float4 * __restrict__ w_norm,
-        float4       * __restrict__ add_dst,
-        float4       * __restrict__ mul_dst,
+        float4       * add_dst,
+        float4       * mul_dst,
         const int   H,
         const int   H4,
         const int   G4,
