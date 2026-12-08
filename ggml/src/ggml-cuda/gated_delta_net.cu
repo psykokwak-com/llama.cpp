@@ -695,7 +695,7 @@ struct gdn_prep_args {
 };
 
 // one CTA per (v head, seq, gdnp_cols columns), the gdnp_nz CTAs of a head form a cluster for the gated norm
-template <bool replay>
+template <bool replay, bool preload_state>
 __global__ void __launch_bounds__(gdnp_nwarps*WARP_SIZE, 2)
 gated_delta_net_prep_f32(const float * curr_state, float * state, const int H, const int T, const float scale,
                          const gdn_prep_args p, const gdn_replay_args rep) {
@@ -716,8 +716,6 @@ gated_delta_net_prep_f32(const float * curr_state, float * state, const int H, c
     __shared__ float nk[gdnp_max_t];
     __shared__ float part[gdnp_max_t];
     __shared__ float no[gdnp_max_t];
-
-    ggml_cuda_pdl_lc();
 
     const int lane        = threadIdx.x;
     const int warp        = threadIdx.y;
@@ -743,11 +741,18 @@ gated_delta_net_prep_f32(const float * curr_state, float * state, const int H, c
     const float  a_h  = p.a[h];
     const float  wn   = p.norm_w[blockIdx.z*gdnp_cols + c16];
 
+    float s_shard[rpl];
+    const float * cs = curr_state + ((int64_t) seq*H + h)*S*S + (int64_t) col*S;
+    if constexpr (preload_state) {
+#pragma unroll
+        for (int r = 0; r < rpl; r++) {
+            s_shard[r] = cs[r*lpc + lane_in_col];
+        }
+    }
+
     ggml_cuda_pdl_sync();
 
-    float s_shard[rpl];
-    {
-        const float * cs = curr_state + ((int64_t) seq*H + h)*S*S + (int64_t) col*S;
+    if constexpr (!preload_state) {
 #pragma unroll
         for (int r = 0; r < rpl; r++) {
             s_shard[r] = cs[r*lpc + lane_in_col];
@@ -861,6 +866,10 @@ gated_delta_net_prep_f32(const float * curr_state, float * state, const int H, c
             }
         }
     }
+
+    // Launch dependents (quantize + ssm_out) after state store so cluster scheduling and state HBM traffic
+    // finish uncontended, while still overlapping quantize + ssm_out weight preload with the T loop.
+    ggml_cuda_pdl_lc();
 
     for (int t = 0; t < T; t++) {
         float k_reg[rpl];
@@ -1001,10 +1010,10 @@ bool ggml_cuda_gdn_prep_supported(const int device, const ggml_cuda_gdn_prep & m
 }
 
 #if !defined(GGML_USE_HIP)
-template <bool replay>
+template <bool replay, bool preload_state>
 static void launch_gated_delta_net_prep(const float * s_d, float * state_d, const int H, const int T, const int n_seqs,
         const float scale, const gdn_prep_args & p, const gdn_replay_args & rep, cudaStream_t stream) {
-    auto kernel = gated_delta_net_prep_f32<replay>;
+    auto kernel = gated_delta_net_prep_f32<replay, preload_state>;
 
     cudaLaunchAttribute attrs[2] = {};
     attrs[0].id               = cudaLaunchAttributeClusterDimension;
@@ -1082,9 +1091,17 @@ void ggml_cuda_op_gated_delta_net_prep(ggml_backend_cuda_context & ctx, const gg
     const float           scale = 1.0f / sqrtf((float) S);
 
     if (dst->src[6]) {
-        launch_gated_delta_net_prep<true>(s_d, cache.data, H, T, n_seqs, scale, p, rep, ctx.stream());
+        if (m.preload_state) {
+            launch_gated_delta_net_prep<true, true>(s_d, cache.data, H, T, n_seqs, scale, p, rep, ctx.stream());
+        } else {
+            launch_gated_delta_net_prep<true, false>(s_d, cache.data, H, T, n_seqs, scale, p, rep, ctx.stream());
+        }
     } else {
-        launch_gated_delta_net_prep<false>(s_d, cache.data, H, T, n_seqs, scale, p, rep, ctx.stream());
+        if (m.preload_state) {
+            launch_gated_delta_net_prep<false, true>(s_d, cache.data, H, T, n_seqs, scale, p, rep, ctx.stream());
+        } else {
+            launch_gated_delta_net_prep<false, false>(s_d, cache.data, H, T, n_seqs, scale, p, rep, ctx.stream());
+        }
     }
 #endif // defined(GGML_USE_HIP)
 }

@@ -2536,6 +2536,26 @@ static int ggml_cuda_try_fuse_gdn_prep(ggml_backend_cuda_context * cuda_ctx, ggm
         }
     }
 
+    const ggml_tensor * s_in = m.gdn->src[5];
+    const auto base_of = [](const ggml_tensor * t) {
+        while (t->view_src != nullptr) {
+            t = t->view_src;
+        }
+        return t;
+    };
+    const ggml_tensor * s_in_base = base_of(s_in);
+    bool preload_state = true;
+    for (int k = 0; k < i && preload_state; ++k) {
+        const ggml_tensor * n = cgraph->nodes[k];
+        if (ggml_is_empty(n) || ggml_cuda_is_view_or_noop(n)) {
+            continue;
+        }
+        if (base_of(n) == s_in_base || !disjoint(n, s_in)) {
+            preload_state = false;
+        }
+    }
+    m.preload_state = preload_state;
+
     ggml_cuda_op_gated_delta_net_prep(*cuda_ctx, m, cache);
     return e - i;
 }
