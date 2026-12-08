@@ -3216,6 +3216,68 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+static int ggml_cuda_try_fuse_pad_set_rows(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
+    ggml_tensor * pad = cgraph->nodes[i];
+    if (pad->op != GGML_OP_PAD || pad->type != GGML_TYPE_F32 || pad->src[0]->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(pad) || !ggml_is_contiguous(pad->src[0])) {
+        return 0;
+    }
+    const int32_t * pp = (const int32_t *) pad->op_params;
+    if (pp[0] != 0 || pp[2] != 0 || pp[3] != 0 || pp[4] != 0 || pp[5] != 0 || pp[6] != 0 || pp[7] != 0 || pp[8] != 0) {
+        return 0;
+    }
+
+    constexpr int max_nodes = 8;
+    int     idxs[max_nodes];
+    ggml_op ops[max_nodes];
+    int     n = 0;
+    idxs[n]  = i;
+    ops[n++] = pad->op;
+
+    ggml_tensor * sr   = nullptr;
+    int           last = -1;
+    for (int k = i + 1; k < cgraph->n_nodes && n < max_nodes; ++k) {
+        ggml_tensor * nd = cgraph->nodes[k];
+        if (ggml_cuda_is_view_or_noop(nd)) {
+            if (nd->view_src == pad) {
+                idxs[n]  = k;
+                ops[n++] = nd->op;
+            }
+            continue;
+        }
+        if (nd->op == GGML_OP_SET_ROWS && nd->src[0]->view_src == pad && n < max_nodes) {
+            sr       = nd;
+            last     = k;
+            idxs[n]  = k;
+            ops[n++] = nd->op;
+        }
+        break;
+    }
+    if (!sr) {
+        return 0;
+    }
+
+    const ggml_tensor * src  = sr->src[0];
+    const ggml_tensor * sidx = sr->src[1];
+    const int64_t       qk   = ggml_blck_size(sr->type);
+    const bool ok =
+        ggml_cuda_pad_set_rows_supported(sr->type) && ggml_is_contiguous(src) && src->ne[0] == pad->ne[0] &&
+        sr->ne[0] == pad->ne[0] && pad->src[0]->ne[0] % qk == 0 && pad->ne[0] % qk == 0 && pad->ne[0]/qk <= WARP_SIZE &&
+        ggml_nrows(src) == ggml_nrows(pad) && src->view_offs == 0 &&
+        (sidx->type == GGML_TYPE_I64 || sidx->type == GGML_TYPE_I32) && ggml_is_contiguous(sidx) &&
+        ggml_nelements(sidx) == ggml_nrows(pad) && sidx->ne[0] == src->ne[1] && src->ne[2] == sidx->ne[1] &&
+        src->ne[3] == 1 && sidx->ne[2] == 1 && sidx->ne[3] == 1 &&
+        ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, &last, 1);
+    if (!ok) {
+        return 0;
+    }
+
+    if (ggml_nrows(pad) > 0) {
+        ggml_cuda_op_pad_set_rows(ctx, pad, sr);
+    }
+    return last - i;
+}
+
 static int ggml_cuda_try_fuse_qsa_pool(ggml_backend_cuda_context & ctx, ggml_cgraph * cgraph, int i) {
     static const bool enabled = [] {
         const char * e = getenv("GGML_CUDA_QSA_POOL_FUSE");
@@ -3547,10 +3609,16 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                         branch.n_nodes = i_last + 1;
                         nodes_to_skip = ggml_cuda_try_fuse_qsa_pool(*cuda_ctx, &branch, i);
                         if (nodes_to_skip == 0) {
+                            nodes_to_skip = ggml_cuda_try_fuse_pad_set_rows(*cuda_ctx, &branch, i);
+                        }
+                        if (nodes_to_skip == 0) {
                             nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, &branch, i);
                         }
                     } else {
                         nodes_to_skip = ggml_cuda_try_fuse_qsa_pool(*cuda_ctx, cgraph, i);
+                        if (nodes_to_skip == 0) {
+                            nodes_to_skip = ggml_cuda_try_fuse_pad_set_rows(*cuda_ctx, cgraph, i);
+                        }
                         if (nodes_to_skip == 0) {
                             nodes_to_skip = ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
                         }

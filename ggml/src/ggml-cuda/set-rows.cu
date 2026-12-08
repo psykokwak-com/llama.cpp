@@ -510,3 +510,59 @@ void ggml_cuda_set_rows_multi(ggml_backend_cuda_context & ctx, ggml_tensor * con
         set_rows_multi_cuda<int32_t>(ctx, dsts, n);
     }
 }
+
+// set_rows of a row zero padded at its end: the zero blocks are quantized from zeros, as the unfused set_rows does
+template <typename block_t, int qk, void (*quantize_func)(const float *, block_t *), typename idx_t>
+static __global__ void k_pad_set_rows_quant(const float * __restrict__ src, const int64_t s01, const int nblk_src, const int nblk,
+        const idx_t * __restrict__ idx, char * __restrict__ dst, const int64_t nb1) {
+    __shared__ float zeros[qk];
+
+    const int64_t row = blockIdx.x;
+    const int     b   = threadIdx.x;
+
+    for (int j = b; j < qk; j += blockDim.x) {
+        zeros[j] = 0.0f;
+    }
+    __syncthreads();
+
+    if (b < nblk) {
+        const float * x = b < nblk_src ? src + row*s01 + b*qk : zeros;
+        quantize_func(x, (block_t *) (dst + (int64_t) idx[row]*nb1) + b);
+    }
+}
+
+bool ggml_cuda_pad_set_rows_supported(ggml_type type) {
+    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0;
+}
+
+void ggml_cuda_op_pad_set_rows(ggml_backend_cuda_context & ctx, const ggml_tensor * pad, const ggml_tensor * set_rows) {
+    const ggml_tensor * x    = pad->src[0];
+    const ggml_tensor * sidx = set_rows->src[1];
+
+    const int64_t nrows    = ggml_nrows(pad);
+    const int     qk       = ggml_blck_size(set_rows->type);
+    const int     nblk_src = x->ne[0] / qk;
+    const int     nblk     = pad->ne[0] / qk;
+    const int64_t s01      = x->nb[1] / sizeof(float);
+
+    const dim3   grid(nrows);
+    const dim3   block(WARP_SIZE);
+    cudaStream_t stream = ctx.stream();
+
+    const auto launch = [&](auto idx) {
+        using idx_t = decltype(idx);
+        const idx_t * idx_d = (const idx_t *) sidx->data;
+        if (set_rows->type == GGML_TYPE_Q4_0) {
+            k_pad_set_rows_quant<block_q4_0, QK4_0, quantize_f32_q4_0_block, idx_t><<<grid, block, 0, stream>>>(
+                (const float *) x->data, s01, nblk_src, nblk, idx_d, (char *) set_rows->data, set_rows->nb[1]);
+        } else {
+            k_pad_set_rows_quant<block_q8_0, QK8_0, quantize_f32_q8_0_block, idx_t><<<grid, block, 0, stream>>>(
+                (const float *) x->data, s01, nblk_src, nblk, idx_d, (char *) set_rows->data, set_rows->nb[1]);
+        }
+    };
+    if (sidx->type == GGML_TYPE_I64) {
+        launch(int64_t{});
+    } else {
+        launch(int32_t{});
+    }
+}
