@@ -1270,6 +1270,70 @@ static __device__ __forceinline__ void flash_attn_ext_f16_empty_tile(
     }
 }
 
+// Q columns of a tile with a granularity of stride_k half2 in DKQ. The loads of a batch of columns are all issued before their stores.
+template<int DKQ, int ncols1, int ncols2, int nwarps, int stride_k, int stride_tile_Q>
+static __device__ __forceinline__ void flash_attn_ext_f16_load_Q(
+        const float2 * const __restrict__ Q_f2,
+        half2        * const __restrict__ tile_Q,
+        const half2 scale_h2,
+        const uint3 ne01,
+        const int gqa_ratio,
+        const int stride_Q1,
+        const int stride_Q2,
+        const int jt,
+        const int zt_gqa) {
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int ncols     = ncols1*ncols2;
+    constexpr int DKQp      = GGML_PAD(DKQ, 16);
+    constexpr int k0_start  = stride_k == warp_size ? 0 : DKQp/2 - (DKQp/2) % (2*stride_k);
+    constexpr int k0_stop   =                             DKQp/2 - (DKQp/2) % (1*stride_k);
+    constexpr int stride_jc = warp_size / stride_k;
+    constexpr int nk        = (k0_stop - k0_start) / stride_k;
+    constexpr int njc       = (ncols + nwarps*stride_jc - 1) / (nwarps*stride_jc);
+    constexpr int nbatch    = nk == 0 ? 1 : (16/nk > 0 ? 16/nk : 1);
+
+    if constexpr (nk > 0) {
+#pragma unroll
+        for (int ijc0 = 0; ijc0 < njc; ijc0 += nbatch) {
+            float2 tmp[nbatch][nk];
+            bool   valid[nbatch];
+            bool   in_tile[nbatch];
+#pragma unroll
+            for (int ib = 0; ib < nbatch; ++ib) {
+                const int jc0 = (ijc0 + ib)*nwarps*stride_jc;
+                const int jc  = jc0 + threadIdx.y*stride_jc + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
+                const int j   = jc / ncols2;
+                const int c   = jc % ncols2;
+
+                in_tile[ib] = ijc0 + ib < njc && (jc0 + nwarps*stride_jc <= ncols || jc < ncols);
+                valid[ib]   = in_tile[ib] && (ncols1 == 1 || jt*ncols1 + j < int(ne01.z)) && (ncols2 == 1 || zt_gqa*ncols2 + c < gqa_ratio);
+
+                const int j_src = valid[ib] ? jt*ncols1 + j : 0;
+                const int c_src = valid[ib] ? c             : 0;
+#pragma unroll
+                for (int ik = 0; ik < nk; ++ik) {
+                    const int k = k0_start + ik*stride_k + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+                    tmp[ib][ik] = DKQp == DKQ || k < DKQ/2 ? Q_f2[j_src*stride_Q1 + c_src*stride_Q2 + k] : make_float2(0.0f, 0.0f);
+                }
+            }
+#pragma unroll
+            for (int ib = 0; ib < nbatch; ++ib) {
+                if (!in_tile[ib]) {
+                    continue;
+                }
+                const int jc = (ijc0 + ib)*nwarps*stride_jc + threadIdx.y*stride_jc + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
+#pragma unroll
+                for (int ik = 0; ik < nk; ++ik) {
+                    const int k = k0_start + ik*stride_k + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+                    tile_Q[jc*stride_tile_Q + k] = valid[ib] ? scale_h2 * make_half2(tmp[ib][ik].x, tmp[ib][ik].y) : make_half2(0.0f, 0.0f);
+                }
+            }
+        }
+    } else {
+        GGML_UNUSED_VARS(Q_f2, tile_Q, scale_h2, ne01, gqa_ratio, stride_Q1, stride_Q2, jt, zt_gqa);
+    }
+}
+
 template<int DKQ, int DV, int ncols1, int ncols2, int nwarps, bool use_logit_softcap, bool bias_indexed, bool V_is_K_view, bool use_sparse, bool needs_fixup, bool is_fixup, typename T_K, typename T_V>
 static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
         const float2 * const __restrict__ Q_f2,
@@ -1366,42 +1430,50 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
     // Q in registers is faster, but register pressure is the biggest bottleneck.
     // The loading is done with decreasing granularity for D for better memory bandwidth.
     const half2 scale_h2 = make_half2(scale, scale);
+    // With a larger DKQ the unrolled loads move register spills into the KV loop.
+    if constexpr (DKQ <= 128) {
+        flash_attn_ext_f16_load_Q<DKQ, ncols1, ncols2, nwarps, warp_size/1, stride_tile_Q>(Q_f2, tile_Q, scale_h2, ne01, gqa_ratio, stride_Q1, stride_Q2, jt, zt_gqa);
+        flash_attn_ext_f16_load_Q<DKQ, ncols1, ncols2, nwarps, warp_size/2, stride_tile_Q>(Q_f2, tile_Q, scale_h2, ne01, gqa_ratio, stride_Q1, stride_Q2, jt, zt_gqa);
+        flash_attn_ext_f16_load_Q<DKQ, ncols1, ncols2, nwarps, warp_size/4, stride_tile_Q>(Q_f2, tile_Q, scale_h2, ne01, gqa_ratio, stride_Q1, stride_Q2, jt, zt_gqa);
+        flash_attn_ext_f16_load_Q<DKQ, ncols1, ncols2, nwarps, warp_size/8, stride_tile_Q>(Q_f2, tile_Q, scale_h2, ne01, gqa_ratio, stride_Q1, stride_Q2, jt, zt_gqa);
+    } else {
 #pragma unroll
-    for (int stride_k : {warp_size, warp_size/2, warp_size/4, warp_size/8}) {
-        const int k0_start  = stride_k == warp_size ? 0 : DKQp/2 - (DKQp/2) % (2*stride_k);
-        const int k0_stop   =                             DKQp/2 - (DKQp/2) % (1*stride_k);
-        const int stride_jc = warp_size / stride_k;
+        for (int stride_k : {warp_size, warp_size/2, warp_size/4, warp_size/8}) {
+            const int k0_start  = stride_k == warp_size ? 0 : DKQp/2 - (DKQp/2) % (2*stride_k);
+            const int k0_stop   =                             DKQp/2 - (DKQp/2) % (1*stride_k);
+            const int stride_jc = warp_size / stride_k;
 
-        if (k0_start == k0_stop) {
-            continue;
-        }
-
-#pragma unroll
-        for (int jc0 = 0; jc0 < ncols; jc0 += nwarps*stride_jc) {
-            const int jc = jc0 + threadIdx.y*stride_jc + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
-
-            if (jc0 + nwarps*stride_jc > ncols && jc >= ncols) {
-                break;
+            if (k0_start == k0_stop) {
+                continue;
             }
 
-            const int j = jc / ncols2;
-            const int c = jc % ncols2;
-
-            if ((ncols1 == 1 || jt*ncols1 + j < int(ne01.z)) && (ncols2 == 1 || zt_gqa*ncols2 + c < gqa_ratio)) {
 #pragma unroll
-                for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
-                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+            for (int jc0 = 0; jc0 < ncols; jc0 += nwarps*stride_jc) {
+                const int jc = jc0 + threadIdx.y*stride_jc + (stride_k == warp_size ? 0 : threadIdx.x / stride_k);
 
-                    const float2 tmp = DKQp == DKQ || k < DKQ/2 ?
-                        Q_f2[(jt*ncols1 + j)*stride_Q1 + c*stride_Q2 + k] : make_float2(0.0f, 0.0f);
-                    tile_Q[jc*stride_tile_Q + k] = scale_h2 * make_half2(tmp.x, tmp.y);
+                if (jc0 + nwarps*stride_jc > ncols && jc >= ncols) {
+                    break;
                 }
-            } else {
-#pragma unroll
-                for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
-                    const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
 
-                    tile_Q[jc*stride_tile_Q + k] = make_half2(0.0f, 0.0f);
+                const int j = jc / ncols2;
+                const int c = jc % ncols2;
+
+                if ((ncols1 == 1 || jt*ncols1 + j < int(ne01.z)) && (ncols2 == 1 || zt_gqa*ncols2 + c < gqa_ratio)) {
+#pragma unroll
+                    for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+                        const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+
+                        const float2 tmp = DKQp == DKQ || k < DKQ/2 ?
+                            Q_f2[(jt*ncols1 + j)*stride_Q1 + c*stride_Q2 + k] : make_float2(0.0f, 0.0f);
+                        tile_Q[jc*stride_tile_Q + k] = scale_h2 * make_half2(tmp.x, tmp.y);
+                    }
+                } else {
+#pragma unroll
+                    for (int k0 = k0_start; k0 < k0_stop; k0 += stride_k) {
+                        const int k = k0 + (stride_k == warp_size ? threadIdx.x : threadIdx.x % stride_k);
+
+                        tile_Q[jc*stride_tile_Q + k] = make_half2(0.0f, 0.0f);
+                    }
                 }
             }
         }
@@ -1875,14 +1947,14 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
             // The values after that are for the partial results of the individual blocks.
             float2 * dstk_fixup_data = dstk_fixup + gridDim.x*(2*ncols) + bidx*(ncols*(DV/2));
 
-#pragma unroll
-            for (int stride_k : {warp_size, warp_size/2, warp_size/4, warp_size/8}) {
+            // With a constant stride_k argument the loops are unrolled and the shared memory loads of several columns are in flight together.
+            auto write_back = [&](const int stride_k) {
                 const int k0_start  = stride_k == warp_size ? 0 : nbatch_combine - nbatch_combine % (2*stride_k);
                 const int k0_stop   =                             nbatch_combine - nbatch_combine % (1*stride_k);
                 const int stride_jc = warp_size / stride_k;
 
                 if (k0_start == k0_stop) {
-                    continue;
+                    return;
                 }
 
 #pragma unroll
@@ -1932,6 +2004,17 @@ static __device__ __forceinline__ void flash_attn_ext_f16_process_tile(
                             dstk[((jt*ncols1 + j_dst)*ne02 + c_dst)*(DV/2) + k00 + k] = dstk_val;
                         }
                     }
+                }
+            };
+            if constexpr (DKQ <= 128) {
+                write_back(warp_size/1);
+                write_back(warp_size/2);
+                write_back(warp_size/4);
+                write_back(warp_size/8);
+            } else {
+#pragma unroll
+                for (int stride_k : {warp_size, warp_size/2, warp_size/4, warp_size/8}) {
+                    write_back(stride_k);
                 }
             }
         }
