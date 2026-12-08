@@ -324,8 +324,24 @@ struct ggml_backend_cuda_context {
     }
 #endif
 
-    ggml_cuda_src1_cache src1_cache;
+    ggml_cuda_src1_cache src1_caches[GGML_CUDA_MAX_STREAMS];
     ggml_cuda_moe_router_state * moe_router = nullptr;
+
+    ggml_cuda_src1_cache & src1_cache() {
+        return src1_caches[curr_stream_no];
+    }
+
+    void src1_cache_invalidate_if_written(const ggml_tensor * node) {
+        for (ggml_cuda_src1_cache & c : src1_caches) {
+            c.invalidate_if_written(node);
+        }
+    }
+
+    void src1_cache_release() {
+        for (ggml_cuda_src1_cache & c : src1_caches) {
+            c.release();
+        }
+    }
     std::vector<const ggml_tensor *> hoisted_nodes;
 
     bool is_hoisted(const ggml_tensor * node) const {
@@ -351,7 +367,7 @@ struct ggml_backend_cuda_context {
 
 // Cache-owned buffer for src1 in q8_1 `layout` (nullptr if not cacheable); *hit: it already holds src1, skip quantizing.
 static inline void * ggml_cuda_src1_cache_get(ggml_backend_cuda_context & ctx, const ggml_tensor * src1, int layout, size_t nbytes, bool * hit) {
-    ggml_cuda_src1_cache & c = ctx.src1_cache;
+    ggml_cuda_src1_cache & c = ctx.src1_cache();
     *hit = false;
     if (!c.enabled || !ggml_is_contiguous(src1) || src1->type != GGML_TYPE_F32) {
         return nullptr;

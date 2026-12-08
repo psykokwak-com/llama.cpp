@@ -2654,7 +2654,7 @@ static int ggml_cuda_try_fuse_top_k_rows(ggml_backend_cuda_context * cuda_ctx, g
     ggml_cuda_top_k_rows(*cuda_ctx, dsts, n);
     for (int r = 0; r < n; ++r) {
         cuda_ctx->hoisted_nodes.push_back(dsts[r]);
-        cuda_ctx->src1_cache.invalidate_if_written(dsts[r]);
+        cuda_ctx->src1_cache_invalidate_if_written(dsts[r]);
     }
     return 0;
 }

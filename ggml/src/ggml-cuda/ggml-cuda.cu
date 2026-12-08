@@ -1450,8 +1450,13 @@ static void ggml_cuda_destroy_h2d_staging(ggml_backend_cuda_context * ctx) {
 
 ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     if (getenv("GGML_CUDA_Q8_1_REUSE_STATS")) {
-        GGML_LOG_INFO("%s: src1 q8_1 reuse: %lld hits, %lld quantizations\n", __func__,
-            (long long) src1_cache.n_hit, (long long) src1_cache.n_miss);
+        int64_t n_hit  = 0;
+        int64_t n_miss = 0;
+        for (const ggml_cuda_src1_cache & c : src1_caches) {
+            n_hit  += c.n_hit;
+            n_miss += c.n_miss;
+        }
+        GGML_LOG_INFO("%s: src1 q8_1 reuse: %lld hits, %lld quantizations\n", __func__, (long long) n_hit, (long long) n_miss);
     }
     std::unique_lock<std::mutex> lock(ggml_cuda_lock);
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
@@ -3566,8 +3571,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
 
             static const bool src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_REUSE");
-            ggml_cuda_src1_cache & src1_cache = cuda_ctx->src1_cache;
-            src1_cache.release();
+            static const bool branch_src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_BRANCH_Q8_1_REUSE");
+            cuda_ctx->src1_cache_release();
             ggml_cuda_moe_router_reset(*cuda_ctx);
             cuda_ctx->hoisted_nodes.clear();
 
@@ -3635,11 +3640,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 ggml_cuda_internal_async_join(*cuda_ctx, node);
 
-                // Pool frees must be LIFO (VMM asserts), so release the cache only when no node allocation is live.
-                if (is_concurrent_event_active) {
-                    src1_cache.release();
+                const bool src1_cache_on = !src1_cache_disabled && node->op == GGML_OP_MUL_MAT &&
+                    (!is_concurrent_event_active || !branch_src1_cache_disabled);
+                if (is_concurrent_event_active && branch_src1_cache_disabled) {
+                    cuda_ctx->src1_cache_release();
                 }
-                src1_cache.enabled = !src1_cache_disabled && !is_concurrent_event_active && node->op == GGML_OP_MUL_MAT;
+                cuda_ctx->src1_cache().enabled = src1_cache_on;
 
                 int nodes_to_skip = 0;
                 if (!ggml_cuda_fusion_disabled()) {
@@ -3675,14 +3681,14 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
 
-                src1_cache.enabled = false;
+                cuda_ctx->src1_cache().enabled = false;
                 if (nodes_to_skip == 0 && cuda_ctx->is_hoisted(node)) {
                     record_inner(i, i);
                     continue;
                 }
                 for (int k = i; k <= i + nodes_to_skip; ++k) {
                     if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
-                        src1_cache.invalidate_if_written(cgraph->nodes[k]);
+                        cuda_ctx->src1_cache_invalidate_if_written(cgraph->nodes[k]);
                         ggml_cuda_moe_router_invalidate(*cuda_ctx, cgraph->nodes[k]);
                     }
                 }
@@ -3720,11 +3726,11 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 GGML_UNUSED(integrated);
 #endif  // NDEBUG
 
-                src1_cache.enabled = !src1_cache_disabled && !is_concurrent_event_active && node->op == GGML_OP_MUL_MAT;
+                cuda_ctx->src1_cache().enabled = src1_cache_on;
                 bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
                 record_inner(i, i);
-                src1_cache.enabled = false;
-                src1_cache.invalidate_if_written(node);
+                cuda_ctx->src1_cache().enabled = false;
+                cuda_ctx->src1_cache_invalidate_if_written(node);
                 ggml_cuda_moe_router_invalidate(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -3735,7 +3741,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     try_launch_concurrent_event(node);
                }
             }
-            src1_cache.release();
+            cuda_ctx->src1_cache_release();
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
