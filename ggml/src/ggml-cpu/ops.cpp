@@ -12516,14 +12516,18 @@ static void ggml_compute_forward_internal_dflash2_lattice(
     const ggml_tensor * tokens = dst->src[3];
     const ggml_tensor * next   = dst->src[4];
     const ggml_tensor * prev   = dst->src[5];
+    const ggml_tensor * d2t    = dst->src[6];
 
     GGML_ASSERT(cand->type == GGML_TYPE_I32 && unary->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32 &&
                 tokens->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_F32);
     GGML_ASSERT(ggml_is_contiguous(cand) && ggml_is_contiguous(unary) && ggml_is_contiguous(gate) &&
                 ggml_is_contiguous(tokens) && ggml_is_contiguous(dst));
+    GGML_ASSERT(d2t == nullptr || (d2t->type == GGML_TYPE_I64 && ggml_is_contiguous(d2t)));
 
     const int64_t tokens_per_block = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 0);
     const float   softcap          = ggml_get_op_params_f32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+    const int32_t logits_direct    = ggml_get_op_params_i32(dst, GGML_INTERNAL_OP_PARAMS + 2);
+    const int64_t unary_stride     = (int64_t) (unary->nb[1] / sizeof(float));
 
     const int64_t top_k      = cand->ne[0];
     const int64_t rank       = gate->ne[0];
@@ -12544,6 +12548,7 @@ static void ggml_compute_forward_internal_dflash2_lattice(
     const float   * unary_d  = (const float *) unary->data;
     const float   * gate_d   = (const float *) gate->data;
     const int32_t * tokens_d = (const int32_t *) tokens->data;
+    const int64_t * d2t_d    = d2t ? (const int64_t *) d2t->data : nullptr;
 
     std::vector<float> succ(top_k * rank);
     std::vector<float> cond(top_k * rank);
@@ -12565,10 +12570,12 @@ static void ggml_compute_forward_internal_dflash2_lattice(
         const int64_t   n_pred = p == 1 ? 1 : top_k;
 
         for (int64_t j = 0; j < top_k; ++j) {
-            row_to_float(next, cand_p[j], succ.data() + j * rank);
+            const int32_t id = d2t_d ? (int32_t) d2t_d[cand_p[j]] : cand_p[j];
+            row_to_float(next, id, succ.data() + j * rank);
         }
         for (int64_t i = 0; i < n_pred; ++i) {
-            const int32_t id = p == 1 ? tokens_d[b * tokens_per_block] : cand_p[i - top_k];
+            const int32_t id = p == 1 ? tokens_d[b * tokens_per_block] :
+                (d2t_d ? (int32_t) d2t_d[cand_p[i - top_k]] : cand_p[i - top_k]);
             float * c = cond.data() + i * rank;
             row_to_float(prev, id, c);
             for (int64_t r = 0; r < rank; ++r) {
@@ -12577,7 +12584,8 @@ static void ggml_compute_forward_internal_dflash2_lattice(
         }
 
         for (int64_t j = 0; j < top_k; ++j) {
-            out[j] = (float) cand_p[j];
+            const int32_t id = d2t_d ? (int32_t) d2t_d[cand_p[j]] : cand_p[j];
+            out[j] = (float) id;
         }
         for (int64_t i = 0; i < top_k; ++i) {
             const float * c = cond.data() + (n_pred == 1 ? 0 : i) * rank;
@@ -12587,7 +12595,7 @@ static void ggml_compute_forward_internal_dflash2_lattice(
                 for (int64_t r = 0; r < rank; ++r) {
                     score += sj[r] * c[r];
                 }
-                score += unary_d[t * top_k + j];
+                score += logits_direct ? unary_d[t * unary_stride + cand_p[j]] : unary_d[t * top_k + j];
                 if (softcap > 0.0f) {
                     score = tanhf(score * (1.0f / softcap)) * softcap;
                 }

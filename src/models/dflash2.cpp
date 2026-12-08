@@ -149,8 +149,35 @@ static bool build_dflash2_selector(llm_graph_context & g, const llama_model & mo
 
     // a reduced draft vocabulary is ranked on its own logits and the winners mapped through d2t;
     // d2t is ascending, so ties break toward the lower token id exactly as on the scattered logits
-    ggml_tensor * logits      = logits_draft ? logits_draft : res->t_logits;
-    ggml_tensor * ranked      = ggml_top_k(ctx0, logits, top_k);
+    ggml_tensor * logits = logits_draft ? logits_draft : res->t_logits;
+    ggml_tensor * ranked = ggml_top_k(ctx0, logits, top_k);
+    ggml_tensor * gate   = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
+
+    const float softcap = hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f ?
+        hparams.f_final_logit_softcapping : 0.0f;
+    auto lattice_table_ok = [&](const ggml_tensor * table) {
+        return table->ne[0] == rank && (table->type == GGML_TYPE_F32 || (table->type == GGML_TYPE_Q8_0 && rank % 32 == 0));
+    };
+    if (lattice_table_ok(model.dflash_selector_next) && lattice_table_ok(model.dflash_selector_prev) &&
+            (size_t) (2 * top_k * (rank + 1) + 3 * top_k) * sizeof(float) <= 48 * 1024 && n_embd >= row_used &&
+            logits->type == GGML_TYPE_F32 && ggml_is_contiguous(logits) &&
+            (!logits_draft || (model.d2t != nullptr && model.d2t->type == GGML_TYPE_I64 && ggml_is_contiguous(model.d2t)))) {
+        ggml_tensor * args[7] = { ranked, logits, gate, tokens, model.dflash_selector_next, model.dflash_selector_prev, logits_draft ? model.d2t : nullptr };
+        const int n_args = logits_draft ? 7 : 6;
+        ggml_tensor * packed = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, block_size, n_blocks, 1,
+                args, n_args, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_lattice"));
+        const int32_t tpb = (int32_t) tokens_per_block;
+        const int32_t logits_direct = 1;
+        memcpy(&packed->op_params[GGML_INTERNAL_OP_PARAMS + 0], &tpb,           sizeof(tpb));
+        memcpy(&packed->op_params[GGML_INTERNAL_OP_PARAMS + 1], &softcap,       sizeof(softcap));
+        memcpy(&packed->op_params[GGML_INTERNAL_OP_PARAMS + 2], &logits_direct, sizeof(logits_direct));
+        packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
+        g.cb(packed, "dflash2_lattice", -1);
+        res->t_h_nextn = packed;
+        ggml_build_forward_expand(g.gf, packed);
+        return true;
+    }
+
     ggml_tensor * logits_rows = ggml_reshape_3d(ctx0, logits, 1, logits->ne[0], n_tokens);
     ggml_tensor * unary       = ggml_reshape_2d(ctx0,
             ggml_get_rows(ctx0, logits_rows, ranked), top_k, n_tokens);
@@ -160,27 +187,6 @@ static bool build_dflash2_selector(llm_graph_context & g, const llama_model & mo
         candidates = ggml_reshape_2d(ctx0,
                 ggml_get_rows(ctx0, ggml_reshape_2d(ctx0, d2t, 1, d2t->ne[0]), ggml_reshape_1d(ctx0, ranked, top_k * n_tokens)),
                 top_k, n_tokens);
-    }
-    ggml_tensor * gate        = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
-
-    const float softcap = hparams.dflash_softcap_post && hparams.f_final_logit_softcapping > 0.0f ?
-        hparams.f_final_logit_softcapping : 0.0f;
-    auto lattice_table_ok = [&](const ggml_tensor * table) {
-        return table->ne[0] == rank && (table->type == GGML_TYPE_F32 || (table->type == GGML_TYPE_Q8_0 && rank % 32 == 0));
-    };
-    if (lattice_table_ok(model.dflash_selector_next) && lattice_table_ok(model.dflash_selector_prev) &&
-            (size_t) (2 * top_k * (rank + 1)) * sizeof(float) <= 48 * 1024 && n_embd >= row_used) {
-        ggml_tensor * args[] = { candidates, unary, gate, tokens, model.dflash_selector_next, model.dflash_selector_prev };
-        ggml_tensor * packed = ggml_custom_4d(ctx0, GGML_TYPE_F32, n_embd, block_size, n_blocks, 1,
-                args, 6, nullptr, GGML_N_TASKS_MAX, const_cast<char *>("ggml_internal_dflash2_lattice"));
-        const int32_t tpb = (int32_t) tokens_per_block;
-        memcpy(&packed->op_params[GGML_INTERNAL_OP_PARAMS + 0], &tpb,     sizeof(tpb));
-        memcpy(&packed->op_params[GGML_INTERNAL_OP_PARAMS + 1], &softcap, sizeof(softcap));
-        packed = ggml_reshape_2d(ctx0, packed, n_embd, block_size * n_blocks);
-        g.cb(packed, "dflash2_lattice", -1);
-        res->t_h_nextn = packed;
-        ggml_build_forward_expand(g.gf, packed);
-        return true;
     }
 
     // Everything below indexes [.., tokens_per_block, n_blocks]: the block
