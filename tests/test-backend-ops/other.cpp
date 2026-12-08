@@ -1972,8 +1972,11 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
             ggml_set_name(down_inject, "post");
             post = ggml_view_2d(ctx, down_inject, hc, n_tokens, down_inject->nb[1], ggml_row_size(type, 32));
         } else {
-            post = ggml_new_tensor_2d(ctx, type, hc, n_tokens);
+            post = ggml_new_tensor_2d(ctx, type, add ? hc + 3 : hc, n_tokens);
             ggml_set_name(post, "post");
+            if (add) {
+                post = ggml_view_2d(ctx, post, hc, n_tokens, post->nb[1], 0);
+            }
         }
 
         if (gated) {

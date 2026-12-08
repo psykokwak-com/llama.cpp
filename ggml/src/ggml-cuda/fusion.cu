@@ -2098,45 +2098,71 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_
 }
 
 
-// the ADD of the two halves of the qwen4exp ffn output, then the gated hc_post that reads it: [SCALE,] SIGMOID, SCALE, DSV4_HC_POST.
-// hc_post reads the two sources of the ADD and sums them itself
-static int ggml_cuda_try_fuse_add_hc_post(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+// the ADD of the two halves of the qwen4exp ffn output, then the gated hc_post that reads it: [VIEW,] [SCALE,] SIGMOID, SCALE, DSV4_HC_POST.
+// hc_post reads the two sources of the ADD and sums them itself. Returns the length of the gate chain and sets g0 to its first node.
+static int ggml_cuda_match_add_hc_post(const ggml_cgraph * cgraph, int i, bool allocated, int & g0) {
     const ggml_tensor * add = cgraph->nodes[i];
-    if (add->op != GGML_OP_ADD || i + 3 >= cgraph->n_nodes) {
+    if (add->op != GGML_OP_ADD || i + 1 >= cgraph->n_nodes) {
         return 0;
     }
 
-    int ng = 0;
-    if (cgraph->nodes[i + 1]->op == GGML_OP_SCALE &&
-        ggml_cuda_can_fuse(cgraph, i + 1, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
-        ng = 3;
-    } else if (cgraph->nodes[i + 1]->op == GGML_OP_UNARY &&
-        ggml_cuda_can_fuse(cgraph, i + 1, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
-        ng = 2;
-    } else {
+    g0 = i + 1;
+    if (ggml_cuda_is_view_or_noop(cgraph->nodes[g0])) {
+        ++g0;
+    }
+    if (g0 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const int ng = cgraph->nodes[g0]->op == GGML_OP_SCALE ? 3 : 2;
+    if (g0 + ng >= cgraph->n_nodes) {
+        return 0;
+    }
+    if (allocated) {
+        const bool ok = ng == 3 ?
+            ggml_cuda_can_fuse(cgraph, g0, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID }) :
+            ggml_cuda_can_fuse(cgraph, g0, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID });
+        if (!ok) {
+            return 0;
+        }
+    } else if (cgraph->nodes[g0 + ng - 2]->op != GGML_OP_UNARY || ggml_get_unary_op(cgraph->nodes[g0 + ng - 2]) != GGML_UNARY_OP_SIGMOID ||
+               cgraph->nodes[g0 + ng - 1]->op != GGML_OP_SCALE || cgraph->nodes[g0 + ng]->op != GGML_OP_DSV4_HC_POST) {
         return 0;
     }
 
-    ggml_tensor *       post = cgraph->nodes[i + 1 + ng];
+    const ggml_tensor * post = cgraph->nodes[g0 + ng];
     const ggml_tensor * a    = add->src[0];
     const ggml_tensor * b    = add->src[1];
     if (post->src[0] != add || post->src[3] || add->type != GGML_TYPE_F32 || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 ||
         !ggml_are_same_shape(a, add) || !ggml_are_same_shape(b, add) || !ggml_are_same_stride(a, b) || a->nb[0] != sizeof(float)) {
         return 0;
     }
+    return ng;
+}
 
-    ggml_op ops[5];
-    for (int k = 0; k < ng + 2; ++k) {
-        ops[k] = cgraph->nodes[i + k]->op;
+static int ggml_cuda_try_fuse_add_hc_post(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    int       g0 = 0;
+    const int ng = ggml_cuda_match_add_hc_post(cgraph, i, true, g0);
+    if (ng == 0) {
+        return 0;
+    }
+    const ggml_tensor * add  = cgraph->nodes[i];
+    ggml_tensor *       post = cgraph->nodes[g0 + ng];
+
+    int     idxs[5] = { i };
+    ggml_op ops[5]  = { GGML_OP_ADD };
+    for (int k = 0; k <= ng; ++k) {
+        idxs[k + 1] = g0 + k;
+        ops[k + 1]  = cgraph->nodes[g0 + k]->op;
     }
     const int n         = ng + 2;
-    const int outputs[] = { i + n - 1 };
-    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outputs, 1) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outputs, 1)) {
+    const int outputs[] = { g0 + ng };
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, outputs, 1) ||
+        !ggml_cuda_check_fusion_memory_ranges(cgraph, i, g0 + ng + 1 - i, outputs, 1)) {
         return 0;
     }
 
-    ggml_cuda_op_dsv4_hc_post(*cuda_ctx, post, ng == 3 ? cgraph->nodes[i + 1] : nullptr, cgraph->nodes[i + ng], add);
-    return n - 1;
+    ggml_cuda_op_dsv4_hc_post(*cuda_ctx, post, ng == 3 ? cgraph->nodes[g0] : nullptr, cgraph->nodes[g0 + ng - 1], add);
+    return g0 + ng - i;
 }
 
 // the nodes of a qwen linear-attention layer around its gated delta net that ggml_cuda_op_gated_delta_net_prep runs:
@@ -3313,6 +3339,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
+        int g0 = 0;
+        if (const int ng = ggml_cuda_match_add_hc_post(cgraph, i, false, g0)) {
+            add_alloc_deps(i, g0 + ng);
+            i = g0 + ng;
+            continue;
+        }
+
         // Keep the inputs of the fused gate/up/GLU MMQ kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).
         if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 2]->op == GGML_OP_GLU) {
             ggml_tensor * glu  = cgraph->nodes[i + 2];
