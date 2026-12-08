@@ -37,6 +37,10 @@ typedef void (*to_fp16_rows_cuda_t)(const void * x, half * y,
 
 to_fp16_rows_cuda_t ggml_get_to_fp16_rows_cuda(ggml_type type);
 
+// q4_0 K and V that share a row list, both converted in one launch; false when the shapes call for the separate conversions
+bool ggml_cuda_q4_0_f16_rows_kv(const void * xk, half * yk, const void * xv, half * yv, int64_t ne00, int64_t ne01,
+    const int32_t * rows, int64_t n_rows, bool unique, cudaStream_t stream);
+
 template<typename dst_t, typename src_t>
  __host__ __device__ inline dst_t ggml_cuda_cast(src_t x) {
     if constexpr (std::is_same_v<dst_t, src_t>) {

@@ -861,7 +861,33 @@ void launch_fattn(
     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : sparse_rows_ok ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : sparse_rows_ok ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
-    if (need_f16_K && K->type != GGML_TYPE_F16) {
+    // q4_0 K and V that read the same rows convert in one launch
+    bool kv_rows_done = false;
+    if (need_f16_K && need_f16_V && !V_is_K_view && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 &&
+            rows != nullptr && (kv_rows != nullptr || (K->ne[3] == 1 && V->ne[3] == 1)) &&
+            ggml_is_contiguously_allocated(K) && ggml_is_contiguously_allocated(V) &&
+            K->ne[0]*K->ne[2] == V->ne[0]*V->ne[2] && K->ne[1] == V->ne[1] &&
+            nb12*QK4_0 == K->ne[0]*sizeof(block_q4_0) && nb11 == K->ne[2]*nb12 &&
+            nb22*QK4_0 == V->ne[0]*sizeof(block_q4_0) && nb21 == V->ne[2]*nb22 &&
+            ggml_cuda_fattn_get_to_fp16_rows(GGML_TYPE_Q4_0) != nullptr) {
+        GGML_ASSERT(f16_extra.K != 0 && f16_extra.V != 0);
+        kv_rows_done = ggml_cuda_q4_0_f16_rows_kv(K_data, (half *) f16_extra.K, V_data, (half *) f16_extra.V,
+            K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, kv_rows == nullptr && n_lists == 1, main_stream);
+        if (kv_rows_done) {
+            const size_t bs = QK4_0;
+            const size_t ts = sizeof(block_q4_0);
+            nb11 = nb11*bs*sizeof(half)/ts;
+            nb12 = nb12*bs*sizeof(half)/ts;
+            nb13 = nb13*bs*sizeof(half)/ts;
+            nb21 = nb21*bs*sizeof(half)/ts;
+            nb22 = nb22*bs*sizeof(half)/ts;
+            nb23 = nb23*bs*sizeof(half)/ts;
+            K_data = (char *) f16_extra.K;
+            V_data = (char *) f16_extra.V;
+        }
+    }
+
+    if (!kv_rows_done && need_f16_K && K->type != GGML_TYPE_F16) {
         const size_t bs = ggml_blck_size(K->type);
         const size_t ts = ggml_type_size(K->type);
 
@@ -896,7 +922,7 @@ void launch_fattn(
         K_data = (char *) K_f16;
     }
 
-    if (need_f16_V && V->type != GGML_TYPE_F16) {
+    if (!kv_rows_done && need_f16_V && V->type != GGML_TYPE_F16) {
         if (V_is_K_view) {
             V_data = K_data;
             nb21   = nb11;
