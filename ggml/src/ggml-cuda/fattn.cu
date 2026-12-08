@@ -341,7 +341,7 @@ static void launch_mask_to_sparse_indices(
 }
 
 // Pass 1 of multi-block sparse mask compaction: count selected columns per chunk in parallel across SMs.
-template <int ncols1, bool oob>
+template <int ncols1, bool oob, bool vec>
 __launch_bounds__(256, 2)
 static __global__ void flash_attn_mask_count_chunks(
         const half * mask_ptr, int32_t * chunk_counts_ptr, const int ne30, const int n_queries,
@@ -366,15 +366,48 @@ static __global__ void flash_attn_mask_count_chunks(
     const uint16_t * mask = (const uint16_t *) (mask_ptr + sequence*s33 + q0*s31);
 
     int thread_count = 0;
-    for (int i = c_beg + tid; i < c_end; i += 256) {
-        bool selected = false;
+    if constexpr (vec) {
+        for (int i = c_beg + 8*tid; i < c_end; i += 8*256) {
+            if (i + 8 > c_end) {
+                for (int ii = i; ii < c_end; ++ii) {
+                    bool selected = false;
 #pragma unroll
-        for (int q = 0; q < ncols1; ++q) {
-            if (!oob || q < nq) {
-                selected |= fattn_half_bits_is_finite(mask[q*s31 + i]);
+                    for (int q = 0; q < ncols1; ++q) {
+                        if (!oob || q < nq) {
+                            selected |= fattn_half_bits_is_finite(mask[q*s31 + ii]);
+                        }
+                    }
+                    thread_count += (int) selected;
+                }
+                break;
             }
+            int4 v[ncols1];
+#pragma unroll
+            for (int q = 0; q < ncols1; ++q) {
+                v[q] = !oob || q < nq ? *(const int4 *) (mask + q*s31 + i) : make_int4(-1, -1, -1, -1);
+            }
+            uint32_t selected = 0;
+#pragma unroll
+            for (int q = 0; q < ncols1; ++q) {
+                const uint16_t * h = (const uint16_t *) &v[q];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    selected |= uint32_t(fattn_half_bits_is_finite(h[k])) << k;
+                }
+            }
+            thread_count += __popc(selected);
         }
-        thread_count += (int) selected;
+    } else {
+        for (int i = c_beg + tid; i < c_end; i += 256) {
+            bool selected = false;
+#pragma unroll
+            for (int q = 0; q < ncols1; ++q) {
+                if (!oob || q < nq) {
+                    selected |= fattn_half_bits_is_finite(mask[q*s31 + i]);
+                }
+            }
+            thread_count += (int) selected;
+        }
     }
 
     int warp_sum = warp_reduce_sum(thread_count);
@@ -566,9 +599,10 @@ void ggml_cuda_flash_attn_ext_compact_mask(
         const dim3 blocks_num(n_chunks, n_groups, mask->ne[3]);
         const ggml_cuda_kernel_launch_params launch_params(blocks_num, dim3(256, 1, 1), 0, stream);
 
-        const auto count_kernel = ncols1 == 1       ? flash_attn_mask_count_chunks<1, false> :
-                                  n_queries % 8 != 0 ? flash_attn_mask_count_chunks<8, true>  :
-                                                       flash_attn_mask_count_chunks<8, false>;
+        const bool vec = s31 % 8 == 0 && s33 % 8 == 0 && (uintptr_t) mask->data % sizeof(int4) == 0;
+        const auto count_kernel = ncols1 == 1        ? (vec ? flash_attn_mask_count_chunks<1, false, true> : flash_attn_mask_count_chunks<1, false, false>) :
+                                  n_queries % 8 != 0 ? (vec ? flash_attn_mask_count_chunks<8, true,  true> : flash_attn_mask_count_chunks<8, true,  false>) :
+                                                       (vec ? flash_attn_mask_count_chunks<8, false, true> : flash_attn_mask_count_chunks<8, false, false>);
         ggml_cuda_kernel_launch(count_kernel, launch_params,
             (const half *) mask->data, chunk_counts, ne30, n_queries, chunk_size, s31, s33);
 

@@ -71,12 +71,30 @@ static __global__ void top_k_mask_kernel(
         if (p < 0 || p >= n_pick) {
             continue;
         }
+        constexpr int n_blk_max = 8;
+        int32_t cells[n_blk_max];
+        if (blocks && n_blk <= n_blk_max) {
+#pragma unroll
+            for (int k = 0; k < n_blk_max; ++k) {
+                cells[k] = k < n_blk ? blocks[k*sb0 + p*sb1] : -1;
+            }
+        }
         if (score && !(score[p*ss0 + i1*ss1 + i2*ss2 + i3*ss3] > -INFINITY)) {
             continue;
         }
         if (!blocks) {
             if (p >= c0 && p < c1) {
                 dst_row[p] = mask_row[p];
+            }
+            continue;
+        }
+        if (n_blk <= n_blk_max) {
+#pragma unroll
+            for (int k = 0; k < n_blk_max; ++k) {
+                const int32_t c = cells[k];
+                if (c >= c0 && c < c1) {
+                    dst_row[c] = mask_row[c];
+                }
             }
             continue;
         }
