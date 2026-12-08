@@ -32,3 +32,21 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
                                    const ggml_tensor * weights,
                                    const ggml_tensor * logits,
                                    const ggml_tensor * ids);
+
+// MUL_MAT of the F32 router weights fused with the top-k selection; it also writes src1 as q8_1 for the expert MUL_MAT_ID
+bool ggml_cuda_should_fuse_moe_router(const ggml_tensor * router, const ggml_tensor * weights, const ggml_cuda_topk_moe_args & args);
+
+void ggml_cuda_op_moe_router_topk(ggml_backend_cuda_context &     ctx,
+                                  const ggml_tensor *             router,
+                                  ggml_tensor *                   weights,
+                                  ggml_tensor *                   ids,
+                                  const ggml_tensor *             denom,
+                                  const ggml_tensor *             scale,
+                                  const ggml_cuda_topk_moe_args & args);
+
+// src1 as q8_1 (MMVQ layout) if the fused router wrote it, else nullptr
+const void * ggml_cuda_moe_router_q8_1(ggml_backend_cuda_context & ctx, const ggml_tensor * src1);
+
+void ggml_cuda_moe_router_invalidate(ggml_backend_cuda_context & ctx, const ggml_tensor * node);
+void ggml_cuda_moe_router_reset(ggml_backend_cuda_context & ctx);
+void ggml_cuda_moe_router_free(ggml_backend_cuda_context & ctx);

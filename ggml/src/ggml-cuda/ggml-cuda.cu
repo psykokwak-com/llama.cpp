@@ -53,6 +53,7 @@
 #include "ggml-cuda/sum.cuh"
 #include "ggml-cuda/sumrows.cuh"
 #include "ggml-cuda/top-k.cuh"
+#include "ggml-cuda/topk-moe.cuh"
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/unary.cuh"
@@ -1456,6 +1457,7 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
     ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
 
     ggml_cuda_destroy_h2d_staging(this);
+    ggml_cuda_moe_router_free(*this);
 
     if (copy_event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(copy_event));
@@ -3566,6 +3568,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             static const bool src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_REUSE");
             ggml_cuda_src1_cache & src1_cache = cuda_ctx->src1_cache;
             src1_cache.release();
+            ggml_cuda_moe_router_reset(*cuda_ctx);
             cuda_ctx->hoisted_nodes.clear();
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
@@ -3677,9 +3680,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     record_inner(i, i);
                     continue;
                 }
-                for (int k = i; k <= i + nodes_to_skip && src1_cache.src1; ++k) {
+                for (int k = i; k <= i + nodes_to_skip; ++k) {
                     if (!ggml_cuda_is_view_or_noop(cgraph->nodes[k])) {
                         src1_cache.invalidate_if_written(cgraph->nodes[k]);
+                        ggml_cuda_moe_router_invalidate(*cuda_ctx, cgraph->nodes[k]);
                     }
                 }
 
@@ -3721,6 +3725,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 record_inner(i, i);
                 src1_cache.enabled = false;
                 src1_cache.invalidate_if_written(node);
+                ggml_cuda_moe_router_invalidate(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }

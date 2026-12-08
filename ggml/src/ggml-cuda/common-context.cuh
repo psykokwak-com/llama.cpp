@@ -218,6 +218,8 @@ struct ggml_cuda_src1_cache {
     }
 };
 
+struct ggml_cuda_moe_router_state;
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -323,6 +325,7 @@ struct ggml_backend_cuda_context {
 #endif
 
     ggml_cuda_src1_cache src1_cache;
+    ggml_cuda_moe_router_state * moe_router = nullptr;
     std::vector<const ggml_tensor *> hoisted_nodes;
 
     bool is_hoisted(const ggml_tensor * node) const {
