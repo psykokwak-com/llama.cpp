@@ -23,6 +23,7 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE) concat_cont(con
                                                                              size_t    stride_dst) {
     static_assert(dim >= 0 && dim <= 2, "dim must be in [0, 2]");
 
+    ggml_cuda_pdl_lc();
     const int64_t n = ne0 * ne1 * ne2;
 
     ggml_cuda_pdl_sync();
@@ -190,6 +191,7 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
           uint64_t   nb1,
           uint64_t   nb2,
           uint64_t   nb3) {
+    ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
     for (uint32_t idx = (uint32_t) blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += (uint32_t) blockDim.x * gridDim.x) {
         const uint2 dm0 = fast_div_modulo(idx,   ne0_fd);
@@ -286,9 +288,9 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
         const int    ne03,
         const uint64_t nb00, const uint64_t nb01, const uint64_t nb02, const uint64_t nb03,
         const uint64_t nb10, const uint64_t nb11, const uint64_t nb12, const uint64_t nb13) {
+    ggml_cuda_pdl_lc();
     const int i = blockIdx.x*blockDim.x + threadIdx.x;
 
-    ggml_cuda_pdl_sync();
     if (i >= n) {
         return;
     }
@@ -313,6 +315,8 @@ static __global__ void __launch_bounds__(CUDA_CONCAT_BLOCK_SIZE)
     } else {
         x = src1 + (i3 - ne03)*nb13 + i2*nb12 + i1*nb11 + i0*nb10;
     }
+
+    ggml_cuda_pdl_sync();
 
     dst[i] = *(const T *) x;
 }
