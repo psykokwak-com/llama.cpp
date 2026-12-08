@@ -504,22 +504,25 @@ static void dequantize_block_q4_0_f16_rows_cuda(const void * vx, half * y, const
 }
 
 // the K and V rows of one deduplicated row list in one launch: the first half of a block converts the K row, the second the V row
-// a warp per entry of rows, entry n_rows is row 0, a row is converted once unless the entries are unique
+// a warp per entry of rows, entry n_live is row 0, a row is converted once unless the entries are unique
 template <bool unique>
 static __global__ void dequantize_q4_0_f16_rows_kv_warp(
         const void * __restrict__ vk, half * __restrict__ yk, const void * __restrict__ vv, half * __restrict__ yv,
         const int64_t ne00, const int64_t ne01,
         const int32_t * __restrict__ rows, const int64_t n_rows,
-        uint32_t * __restrict__ seen) {
+        uint32_t * __restrict__ seen, const int32_t * __restrict__ n_rows_dev) {
+    ggml_cuda_pdl_sync();
+
     const int     lane   = threadIdx.x % WARP_SIZE;
     const int64_t nwarps = (int64_t) gridDim.x*blockDim.x / WARP_SIZE;
     const int64_t nb_row = ne00 / QK4_0;
     const int64_t nparts = (nb_row + 7) / 8;
     const int     il     = lane / 8;
     const int     ir     = lane % 8;
+    const int64_t n_live = n_rows_dev ? min((int64_t) *n_rows_dev, n_rows) : n_rows;
 
-    for (int64_t e = ((int64_t) blockIdx.x*blockDim.x + threadIdx.x) / WARP_SIZE; e <= n_rows; e += nwarps) {
-        const int64_t row = e < n_rows ? rows[e] : 0;
+    for (int64_t e = ((int64_t) blockIdx.x*blockDim.x + threadIdx.x) / WARP_SIZE; e <= n_live; e += nwarps) {
+        const int64_t row = e < n_live ? rows[e] : 0;
         if (row < 0 || row >= ne01) {
             continue;
         }
@@ -544,10 +547,12 @@ static __global__ void dequantize_q4_0_f16_rows_kv_warp(
             }
         }
     }
+    __syncthreads();
+    ggml_cuda_pdl_lc();
 }
 
 bool ggml_cuda_q4_0_f16_rows_kv(const void * xk, half * yk, const void * xv, half * yv, const int64_t ne00, const int64_t ne01,
-        const int32_t * rows, const int64_t n_rows, const bool unique, cudaStream_t stream) {
+        const int32_t * rows, const int64_t n_rows, const bool unique, cudaStream_t stream, const int32_t * n_rows_dev) {
     const int64_t nb_row     = ne00 / QK4_0;
     const int64_t nparts     = (nb_row + 7) / 8;
     const int64_t nparts_all = (ne00*ne01 + 255) / 256;
@@ -559,11 +564,13 @@ bool ggml_cuda_q4_0_f16_rows_kv(const void * xk, half * yk, const void * xv, hal
         return false;
     }
     constexpr int warps_per_block = 8;
-    const int64_t max_blocks = (int64_t) ggml_cuda_info().devices[device].nsm * 8;
+    const int64_t max_blocks = (int64_t) ggml_cuda_info().devices[device].nsm * 4;
     const dim3 num_blocks((unsigned int) std::min((n_rows + warps_per_block) / warps_per_block, max_blocks), 1, 1);
     const dim3 block_dims(warps_per_block*WARP_SIZE, 1, 1);
+    const ggml_cuda_kernel_launch_params launch_params(num_blocks, block_dims, 0, stream);
     if (unique) {
-        dequantize_q4_0_f16_rows_kv_warp<true><<<num_blocks, block_dims, 0, stream>>>(xk, yk, xv, yv, ne00, ne01, rows, n_rows, nullptr);
+        ggml_cuda_kernel_launch(dequantize_q4_0_f16_rows_kv_warp<true>, launch_params,
+            xk, yk, xv, yv, ne00, ne01, rows, n_rows, (uint32_t *) nullptr, n_rows_dev);
         return true;
     }
     uint32_t * seen = dequantize_q4_0_rows_seen_bitmap(device, stream, ne01);
@@ -572,7 +579,8 @@ bool ggml_cuda_q4_0_f16_rows_kv(const void * xk, half * yk, const void * xv, hal
     }
     const size_t nwords = (size_t) ((ne01 + 31) / 32);
     CUDA_CHECK(cudaMemsetAsync(seen, 0, nwords * sizeof(uint32_t), stream));
-    dequantize_q4_0_f16_rows_kv_warp<false><<<num_blocks, block_dims, 0, stream>>>(xk, yk, xv, yv, ne00, ne01, rows, n_rows, seen);
+    ggml_cuda_kernel_launch(dequantize_q4_0_f16_rows_kv_warp<false>, launch_params,
+        xk, yk, xv, yv, ne00, ne01, rows, n_rows, seen, n_rows_dev);
     return true;
 }
 

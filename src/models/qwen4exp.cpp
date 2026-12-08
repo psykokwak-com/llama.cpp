@@ -910,7 +910,9 @@ public:
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
 
-    ggml_tensor * sel_all = nullptr; // the selection of every layer when the indexer picks all pools
+    ggml_tensor * sel_all     = nullptr; // the selection of every layer when the indexer picks all pools
+    ggml_tensor * idx_weights = nullptr; // constant [n_idx_h, n_tokens] indexer head weights shared across QSA layers
+    ggml_tensor * keep_mask   = nullptr; // constant [n_kv] 0.0f mask shared across QSA layers
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -1090,10 +1092,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
     if (pick_all && cparams.fused_top_k_mask && n_top_pool == n_pool) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
         if (!inp_kpool->sel_all) {
+            if (!inp_kpool->keep_mask) {
+                inp_kpool->keep_mask = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+            }
             ggml_tensor * vis   = ggml_cast(ctx0, inp_kpool->pool_mask, GGML_TYPE_F32);
             ggml_tensor * top_k = ggml_top_k(ctx0, vis, n_top_pool);
-            ggml_tensor * keep  = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
-            inp_kpool->sel_all  = ggml_top_k_mask(ctx0, keep, top_k, vis, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
+            inp_kpool->sel_all  = ggml_top_k_mask(ctx0, inp_kpool->keep_mask, top_k, vis, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
             res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, inp_kpool->sel_all, il});
             cb(inp_kpool->sel_all, "indexer_sel", il);
         }
@@ -1164,8 +1168,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
 
     // the reference sums the rectified head scores unweighted, scaled by 1/sqrt(head_dim),
     // which is the lightning indexer with every head weight set to that scale
-    ggml_tensor * weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    if (!inp_kpool->idx_weights) {
+        inp_kpool->idx_weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
+    }
+    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, inp_kpool->idx_weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
@@ -1202,8 +1208,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     if (cparams.fused_top_k_mask) {
         GGML_ASSERT(kpool*n_top_pool + inp_kpool->tail_idxs->ne[0] == inp_kpool->n_sel);
 
-        ggml_tensor * keep = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
-        ggml_tensor * sel  = ggml_top_k_mask(ctx0, keep, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+        if (!inp_kpool->keep_mask) {
+            inp_kpool->keep_mask = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
+        }
+        ggml_tensor * sel  = ggml_top_k_mask(ctx0, inp_kpool->keep_mask, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
 

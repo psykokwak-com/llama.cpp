@@ -572,7 +572,7 @@ static __host__ __device__ auto ggml_cuda_fattn_kv_dtype() {
     }
 }
 
-static constexpr int FATTN_COMPACT_MASK_MAX_CHUNKS = 128;
+static constexpr int FATTN_COMPACT_MASK_MAX_CHUNKS = 256;
 
 void ggml_cuda_flash_attn_ext_compact_mask(
         const ggml_tensor * mask, int32_t * indices, int32_t * counts, int32_t * chunk_counts,
@@ -876,6 +876,7 @@ void launch_fattn(
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     int32_t n_kv_max = 0;
     size_t  n_lists  = 0;
+    int32_t * sparse_counts_ptr = nullptr;
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
@@ -888,6 +889,7 @@ void launch_fattn(
         KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + n_chunk_scratch);
         int32_t * counts_ptr       = KV_max.ptr + size_t(n_kv_max)*n_lists;
         int32_t * chunk_counts_ptr = n_chunk_scratch > 0 ? counts_ptr + n_lists : nullptr;
+        sparse_counts_ptr          = counts_ptr;
         ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, counts_ptr, chunk_counts_ptr, Q->ne[1], ncols1, n_kv_max, main_stream);
     }
 
@@ -906,8 +908,10 @@ void launch_fattn(
             nb22*QK4_0 == V->ne[0]*sizeof(block_q4_0) && nb21 == V->ne[2]*nb22 &&
             ggml_cuda_fattn_get_to_fp16_rows(GGML_TYPE_Q4_0) != nullptr) {
         GGML_ASSERT(f16_extra.K != 0 && f16_extra.V != 0);
+        const bool unique_sparse_list = kv_rows == nullptr && n_lists == 1;
         kv_rows_done = ggml_cuda_q4_0_f16_rows_kv(K_data, (half *) f16_extra.K, V_data, (half *) f16_extra.V,
-            K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, kv_rows == nullptr && n_lists == 1, main_stream);
+            K->ne[0]*K->ne[2], K->ne[1], rows, n_rows, unique_sparse_list, main_stream,
+            unique_sparse_list ? sparse_counts_ptr : nullptr);
         if (kv_rows_done) {
             const size_t bs = QK4_0;
             const size_t ts = sizeof(block_q4_0);
