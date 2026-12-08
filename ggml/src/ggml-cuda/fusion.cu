@@ -2095,7 +2095,7 @@ static hc_mix_prefetch ggml_cuda_hc_mix_find_prefetch(const ggml_cgraph * cgraph
     return pf;
 }
 
-static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+static int ggml_cuda_match_hc_mix(int device, const ggml_cgraph * cgraph, int i, bool allocated) {
     static constexpr ggml_op ops[] = {
         GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_SCALE,
         GGML_OP_VIEW, GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_DSV4_HC_PRE,
@@ -2111,18 +2111,18 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_
         }
     }
 
-    ggml_tensor ** nd = cgraph->nodes + i;
+    ggml_tensor * const * nd = cgraph->nodes + i;
     const ggml_tensor * rms = nd[0];
     const ggml_tensor * mul = nd[1];
     const ggml_tensor * xn2 = nd[2];
     const ggml_tensor * xn3 = nd[3];
     const ggml_tensor * mmd = nd[4];
-    ggml_tensor *       sc  = nd[5];
+    const ggml_tensor * sc  = nd[5];
     const ggml_tensor * lo  = nd[6];
     const ggml_tensor * act = nd[7];
     const ggml_tensor * mmu = nd[8];
     const ggml_tensor * g3  = nd[9];
-    ggml_tensor *       pre = nd[10];
+    const ggml_tensor * pre = nd[10];
 
     const ggml_tensor * x      = rms->src[0];
     const ggml_tensor * w_norm = mul->src[1];
@@ -2134,7 +2134,7 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_
     const int64_t nt     = x->ne[2];
 
     if (x->type != GGML_TYPE_F32 || x->nb[0] != sizeof(float) || x->ne[3] != 1 ||
-        !ggml_cuda_hc_mix_supported(cuda_ctx->device, n_embd, hc, w_up->ne[0], nt)) {
+        !ggml_cuda_hc_mix_supported(device, n_embd, hc, w_up->ne[0], nt)) {
         return 0;
     }
     if (mul->src[0] != rms || w_norm->type != GGML_TYPE_F32 || !ggml_is_contiguous(w_norm) || w_norm->ne[0] != n_embd ||
@@ -2167,11 +2167,27 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_
     }
 
     const int outputs[] = { i + 5, i + n - 1 };
-    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outputs, 2) || !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outputs, 2)) {
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, ops, outputs, 2)) {
+        return 0;
+    }
+    if (allocated && !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, outputs, 2)) {
+        return 0;
+    }
+    return n;
+}
+
+int ggml_cuda_hc_mix_len(int device, const ggml_cgraph * cgraph, int i) {
+    return ggml_cuda_match_hc_mix(device, cgraph, i, false);
+}
+
+static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const int n = ggml_cuda_match_hc_mix(cuda_ctx->device, cgraph, i, true);
+    if (n == 0) {
         return 0;
     }
 
-    ggml_cuda_op_dsv4_hc_mix(*cuda_ctx, rms, mul, mmd, sc, mmu, pre, ggml_cuda_hc_mix_find_prefetch(cgraph, i + n));
+    ggml_tensor ** nd = cgraph->nodes + i;
+    ggml_cuda_op_dsv4_hc_mix(*cuda_ctx, nd[0], nd[1], nd[4], nd[5], nd[8], nd[10], ggml_cuda_hc_mix_find_prefetch(cgraph, i + n));
     return n - 1;
 }
 

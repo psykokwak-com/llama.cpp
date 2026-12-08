@@ -3983,12 +3983,35 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         }
     }
 
+    // nodes strictly inside a fused subgraph never execute standalone; placing a fork on them creates a dead
+    // region that can hide the real fork at the subgraph's output (e.g. QSA on the last layer after out_ids crop)
+    std::vector<char> fused_interior(n, 0);
+    if (!ggml_cuda_fusion_disabled()) {
+        for (int i = 0; i < n; ++i) {
+            if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM) {
+                const int len = ggml_cuda_hc_mix_len(cuda_ctx->device, cgraph, i);
+                if (len > 1) {
+                    for (int k = i; k < i + len - 1; ++k) {
+                        fused_interior[k] = 1;
+                    }
+                }
+            } else if (cgraph->nodes[i]->op == GGML_OP_GATED_DELTA_NET) {
+                const int first = ggml_cuda_gdn_prep_first(cuda_ctx->device, cgraph, i);
+                if (first >= 0) {
+                    for (int k = first; k < i; ++k) {
+                        fused_interior[k] = 1;
+                    }
+                }
+            }
+        }
+    }
+
     auto & events = cuda_ctx->stream_context().events();
     int region_end = -1;
 
     for (int f = 0; f + 2 < n; ++f) {
         ggml_tensor * fork = cgraph->nodes[f];
-        if (f < region_end || is_view(fork)) {
+        if (f < region_end || is_view(fork) || fused_interior[f]) {
             continue;
         }
         // large batches are bound by compute, and the longer lifetimes would grow the compute buffer that they size
