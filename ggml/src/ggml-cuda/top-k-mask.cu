@@ -23,6 +23,10 @@ static __global__ void top_k_mask_kernel(
     ggml_cuda_pdl_lc();
 
     const int64_t ir = blockIdx.x;
+    constexpr int64_t nv16 = sizeof(int4)/sizeof(T);
+    const int64_t n_unit = vec ? nv16 : 1;
+    const int64_t c0 = n_unit*((int64_t) blockIdx.y*(n_kv/n_unit)/gridDim.y);
+    const int64_t c1 = blockIdx.y + 1 == gridDim.y ? n_kv : n_unit*((int64_t) (blockIdx.y + 1)*(n_kv/n_unit)/gridDim.y);
     const int64_t i1 = ir % ne1;
     const int64_t i2 = (ir / ne1) % ne2;
     const int64_t i3 = ir / (ne1*ne2);
@@ -42,11 +46,11 @@ static __global__ void top_k_mask_kernel(
             fill[j] = ninf;
         }
         const int4 fill4 = *(const int4 *) fill;
-        for (int64_t i = threadIdx.x; i < n_kv/nv; i += blockDim.x) {
+        for (int64_t i = c0/nv + threadIdx.x; i < c1/nv; i += blockDim.x) {
             ((int4 *) dst_row)[i] = fill4;
         }
     } else {
-        for (int64_t i = threadIdx.x; i < n_kv; i += blockDim.x) {
+        for (int64_t i = c0 + threadIdx.x; i < c1; i += blockDim.x) {
             dst_row[i] = ninf;
         }
     }
@@ -57,7 +61,7 @@ static __global__ void top_k_mask_kernel(
     for (int64_t i = threadIdx.x; i < n_top + n_extra; i += blockDim.x) {
         if (i >= n_top) {
             const int32_t c = extra[(i - n_top)*se0 + i1*se1 + i2*se2 + i3*se3];
-            if (c >= 0 && c < n_kv) {
+            if (c >= c0 && c < c1) {
                 dst_row[c] = mask_row[c];
             }
             continue;
@@ -71,14 +75,14 @@ static __global__ void top_k_mask_kernel(
             continue;
         }
         if (!blocks) {
-            if (p < n_kv) {
+            if (p >= c0 && p < c1) {
                 dst_row[p] = mask_row[p];
             }
             continue;
         }
         for (int64_t k = 0; k < n_blk; ++k) {
             const int32_t c = blocks[k*sb0 + p*sb1];
-            if (c >= 0 && c < n_kv) {
+            if (c >= c0 && c < c1) {
                 dst_row[c] = mask_row[c];
             }
         }
@@ -109,7 +113,9 @@ static void top_k_mask_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst) 
     const size_t sf = sizeof(float);
 
     const dim3 block_dims(CUDA_TOP_K_MASK_BLOCK_SIZE, 1, 1);
-    const dim3 grid_dims(ggml_nrows(dst), 1, 1);
+    // a long row is split over blocks that each fill and scatter into their own range of columns, in 16-byte units
+    const int64_t n_split = vec ? std::max<int64_t>(1, std::min<int64_t>(n_kv/4096, 64)) : 1;
+    const dim3 grid_dims(ggml_nrows(dst), n_split, 1);
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
 
     ggml_cuda_kernel_launch(top_k_mask_kernel<T>, launch_params,
