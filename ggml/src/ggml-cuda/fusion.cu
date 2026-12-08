@@ -2068,6 +2068,9 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 // try and fuse nodes and return the number of nodes to skip
 static hc_mix_prefetch ggml_cuda_hc_mix_find_prefetch(const ggml_cgraph * cgraph, int j0) {
     static const int64_t cap = (getenv("GGML_CUDA_HC_MIX_PREFETCH_KB") ? atoll(getenv("GGML_CUDA_HC_MIX_PREFETCH_KB")) : 4096)*1024;
+    // cp.async.bulk.prefetch.L2 stalls ~20 us when a range ends within 8 MiB of unmapped VA past a buffer's 2 MiB-aligned end
+    constexpr uintptr_t vmm_gran   = 2ull*1024*1024;
+    constexpr uintptr_t tail_guard = 8ull*1024*1024;
 
     hc_mix_prefetch pf = {};
     int64_t total = 0;
@@ -2082,8 +2085,21 @@ static hc_mix_prefetch ggml_cuda_hc_mix_find_prefetch(const ggml_cgraph * cgraph
                 ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
             continue;
         }
-        const uintptr_t a  = ((uintptr_t) w->data + 15) & ~(uintptr_t) 15;
-        const int64_t   sz = std::min<int64_t>((int64_t) ((uintptr_t) w->data + ggml_nbytes(w) - a), cap - total) & ~(int64_t) 15;
+        const uintptr_t a   = ((uintptr_t) w->data + 15) & ~(uintptr_t) 15;
+        uintptr_t       end = (uintptr_t) w->data + ggml_nbytes(w);
+        const uintptr_t buf_base = (uintptr_t) ggml_backend_buffer_get_base(w->buffer);
+        const size_t    buf_size = ggml_backend_buffer_get_size(w->buffer);
+        if (buf_base != 0 && buf_size > 0 && a >= buf_base && a < buf_base + buf_size) {
+            const uintptr_t buf_end  = (buf_base + buf_size + vmm_gran - 1) & ~(vmm_gran - 1);
+            const uintptr_t safe_end = buf_end > tail_guard ? buf_end - tail_guard : 0;
+            if (end > safe_end) {
+                end = safe_end;
+            }
+        }
+        if (end <= a) {
+            continue;
+        }
+        const int64_t sz = std::min<int64_t>((int64_t) (end - a), cap - total) & ~(int64_t) 15;
         if (sz <= 0) {
             continue;
         }
