@@ -5,6 +5,7 @@
 #include "ggml-cuda/common-reduce.cuh"
 #include "ggml-cuda/common-fastdiv.cuh"
 #include "ggml-cuda/convert.cuh"
+#include "quantize.cuh"
 #include "unary.cuh"
 
 #if !defined(GGML_USE_HIP)
@@ -693,6 +694,7 @@ struct gdn_prep_args {
     const float * z;      int64_t sz1, sz2, sz3;
     const float * norm_w;
     float *       out;    int64_t so1, so2, so3;
+    int4 *        q8;     int     q8_ds;
     int           H_k;
     float         eps_q, scale_q, eps_k, scale_k, eps_o;
 };
@@ -981,11 +983,38 @@ gated_delta_net_prep_f32(const float * curr_state, float * state, const int H, c
         }
         no[tid] = rsqrtf(ss/S + p.eps_o);
     }
-    cluster.sync();
 
+    if (p.q8 == nullptr) {
+        cluster.sync();
+        if (t16 < T) {
+            const float sg = 1.0f / (1.0f + expf(-zv));
+            p.out[seq*p.so3 + t16*p.so2 + h*p.so1 + blockIdx.z*gdnp_cols + c16] = ((att[t16][c16]*no[t16])*wn)*sg;
+        }
+        return;
+    }
+
+    // a q8_1 block spans the columns of an even CTA and the next one, which pushes its outputs into the even one
+    __shared__ __align__(16) float q8s[gdnp_max_t][2*gdnp_cols];
+    const unsigned int rank = cluster.block_rank();
+    __syncthreads();
     if (t16 < T) {
         const float sg = 1.0f / (1.0f + expf(-zv));
-        p.out[seq*p.so3 + t16*p.so2 + h*p.so1 + blockIdx.z*gdnp_cols + c16] = ((att[t16][c16]*no[t16])*wn)*sg;
+        const float o  = ((att[t16][c16]*no[t16])*wn)*sg;
+        p.out[seq*p.so3 + t16*p.so2 + h*p.so1 + blockIdx.z*gdnp_cols + c16] = o;
+        cluster.map_shared_rank(&q8s[0][0], rank & ~1u)[t16*2*gdnp_cols + (rank & 1u)*gdnp_cols + c16] = o;
+    }
+    cluster.sync();
+    if ((rank & 1u) == 0 && tid < 8*MMQ_FEW_NCOLS) {
+        const int    g  = tid / 8;
+        const int    k4 = tid % 8;
+        const float4 xi = g < T ? *(const float4 *) &q8s[g][4*k4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const int    i0 = h*S + blockIdx.z*gdnp_cols;
+        int4 *       yg = p.q8 + (i0/QK_K)*MMQ_FEW_Q8_1_INT4;
+        if (p.q8_ds == MMQ_Q8_1_DS_LAYOUT_DS4) {
+            quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_DS4, false>(xi, yg, i0 % QK_K + 4*k4, g);
+        } else {
+            quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_D4, false>(xi, yg, i0 % QK_K + 4*k4, g);
+        }
     }
 #else
     GGML_UNUSED_VARS(curr_state, state, H, T, scale, p, rep);
@@ -1132,6 +1161,9 @@ void ggml_cuda_op_gated_delta_net_prep(ggml_backend_cuda_context & ctx, const gg
     p.so1     = f(m.out->nb[1]);
     p.so2     = f(m.out->nb[2]);
     p.so3     = f(m.out->nb[3]);
+    p.q8      = (int4 *) m.q8;
+    p.q8_ds   = m.q8_ds;
+    GGML_ASSERT(m.q8 == nullptr || (n_seqs == 1 && T <= MMQ_FEW_NCOLS && ggml_is_contiguous(m.out) && (H*S) % QK_K == 0));
     p.H_k     = (int) dst->src[1]->ne[1];
     p.eps_q   = ggml_get_op_params_f32(m.rms_q, 0);
     p.scale_q = ggml_get_op_params_f32(m.scale_q, 0);

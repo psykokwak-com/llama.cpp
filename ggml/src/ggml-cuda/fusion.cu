@@ -19,6 +19,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "quantize.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -2618,6 +2619,15 @@ static int ggml_cuda_try_fuse_gdn_prep(ggml_backend_cuda_context * cuda_ctx, ggm
         }
     }
     m.preload_state = preload_state;
+
+    const ggml_tensor * v = m.gdn->src[2];
+    if (v->ne[2] <= MMQ_FEW_NCOLS && v->ne[3] == 1 && (v->ne[0]*v->ne[1]) % QK_K == 0) {
+        int q8_layout = -1;
+        m.q8 = ggml_cuda_q8_1_prefill(*cuda_ctx, cgraph, e + 1, m.out,
+            ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMQ_FEW_D4) | ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMQ_FEW_DS4), &q8_layout,
+            v->ne[0]*v->ne[1]);
+        m.q8_ds = q8_layout == GGML_CUDA_Q8_1_MMQ_FEW_DS4 ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
+    }
 
     ggml_cuda_op_gated_delta_net_prep(*cuda_ctx, m, cache);
     return e - i;

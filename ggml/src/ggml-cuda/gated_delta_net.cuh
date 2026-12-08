@@ -63,6 +63,8 @@ struct ggml_cuda_gdn_prep {
     const ggml_tensor * z       = nullptr; // before the sigmoid
     ggml_tensor *       out     = nullptr;
     bool                preload_state = false; // true when no earlier graph node writes gdn->src[5]
+    void *              q8      = nullptr; // the q8_1 copy of out as rows of H*S values in the few-row MMQ layout
+    int                 q8_ds   = 0;       // its mmq_q8_1_ds_layout
 };
 
 bool ggml_cuda_gdn_prep_supported(int device, const ggml_cuda_gdn_prep & m);
