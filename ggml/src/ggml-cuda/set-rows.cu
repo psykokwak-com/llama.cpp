@@ -511,7 +511,7 @@ void ggml_cuda_set_rows_multi(ggml_backend_cuda_context & ctx, ggml_tensor * con
     }
 }
 
-// set_rows of a row zero padded at its end: the zero blocks are quantized from zeros, as the unfused set_rows does
+// the zero blocks are quantized from zeros, as the unfused set_rows does
 template <typename block_t, int qk, void (*quantize_func)(const float *, block_t *), typename idx_t>
 static __global__ void k_pad_set_rows_quant(const float * __restrict__ src, const int64_t s01, const int nblk_src, const int nblk,
         const idx_t * __restrict__ idx, char * __restrict__ dst, const int64_t nb1) {

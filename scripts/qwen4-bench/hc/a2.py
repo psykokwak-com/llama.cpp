@@ -20,7 +20,6 @@ bins=[(0,1e3),(1e3,2e3),(2e3,5e3),(5e3,2e4),(2e4,1e5),(1e5,3e5),(3e5,1e9)]
 for lo,hi in bins:
     g=[x[0] for x in gaps if lo<=x[0]<hi]
     print(f"gaps {lo/1e3:6.0f}-{hi/1e3:8.0f} us: n={len(g):7d} total {sum(g)/1e6:8.2f} ms = {sum(g)/wall*100:5.2f}% of wall")
-# kernel families
 fam=collections.defaultdict(lambda:[0,0,0,0])
 for s,e,n,g,b,st,gi,gn in K:
     f=fam[strs.get(n,str(n))]; f[0]+=1; f[1]+=e-s; f[2]+=g; f[3]+=g*b
@@ -29,7 +28,6 @@ print(f"distinct kernels {len(fam)}")
 print(f"{'kernel':60s} {'n':>8s} {'tot_ms':>8s} {'%':>5s} {'avg_us':>7s} {'avg_blk':>8s} {'avg_thr':>9s}")
 for n,f in sorted(fam.items(),key=lambda x:-x[1][1])[:45]:
     print(f"{n[:60]:60s} {f[0]:8d} {f[1]/1e6:8.2f} {f[1]/tot*100:5.1f} {f[1]/f[0]/1e3:7.2f} {f[2]/f[0]:8.0f} {f[3]/f[0]:9.0f}")
-# occupancy: fraction of kernel time in kernels with < 170 blocks, <1024, etc
 for thr in (32,170,680,4096):
     t=sum(e-s for s,e,n,g,b,*_ in K if g<thr); cnt=sum(1 for s,e,n,g,b,*_ in K if g<thr)
     print(f"kernels with grid<{thr}: {cnt/len(K)*100:.1f}% of launches, {t/tot*100:.1f}% of kernel time")

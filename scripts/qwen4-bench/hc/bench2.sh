@@ -14,8 +14,7 @@ rm -f "$LOG"
 
 echo "=== PRE-RUN MEMORY [$TAG] ==="
 free -m
-# Drop stale page cache BEFORE launching llama-server so loading 23 GiB GPU weights
-# does not collide with a 21 GiB engram still cached from a prior run.
+# a prior run's engram still in the page cache would collide with the weight load
 sudo sh -c 'echo 3 > /proc/sys/vm/drop_caches'
 echo "=== POST-PRE-DROP MEMORY [$TAG] ==="
 free -m
@@ -60,7 +59,7 @@ for _ in $(seq 1 180); do
 done
 [ "$ok" -eq 1 ] || { echo "[hc] HEALTH TIMEOUT"; tail -n 25 "$LOG"; exit 1; }
 
-# Evict only the loaded weight files and compact; dropping all caches would unmap the server's populated engram pages
+# dropping all caches would unmap the server's engram pages
 python3 -I -c 'import os, sys
 for p in sys.argv[1:]:
     fd = os.open(p, os.O_RDONLY); os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED); os.close(fd)' "$MODEL" "$DRAFT"
@@ -68,7 +67,6 @@ sudo sh -c 'echo 1 > /proc/sys/vm/compact_memory'
 echo "=== POST-DROP/COMPACT MEMORY [$TAG] ==="
 free -m
 
-# Warm any missing engram slices to 100.0% via 8-thread POSIX_FADV_RANDOM
 python3 - "$ENGRAM" <<'PY'
 import ctypes, os, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -106,7 +104,6 @@ if todo:
         os.close(fd2)
     with ThreadPoolExecutor(max_workers=8) as ex:
         list(ex.map(read_slice, todo))
-# Verify post-warm residency of engram
 fd = os.open(path, os.O_RDONLY)
 res, tot = 0, 0
 for off in range(0, sz, chunk):
@@ -127,7 +124,6 @@ free -m
 mf0=$(awk '{print $12}' "/proc/$SRV_PID/stat" 2>/dev/null || echo 0)
 
 echo "[hc] vram_load=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"
-# 1. Warmup (populates CUDA graphs)
 curl -s -m 90 "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"List the first 50 prime numbers."}],"max_tokens":128,"temperature":0.0}' >/dev/null
 
@@ -137,24 +133,20 @@ echo "[hc] vram_warm=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader)
 mn0=$(awk '{print $10}' "/proc/$SRV_PID/stat")
 if [ -n "${STRACE:-}" ]; then (sleep 1.5; timeout -s INT 2 sudo -n strace -f -c -e trace=memory,ioctl -p "$SRV_PID" -o "$SCRATCH/strace_$TAG.txt" 2>/dev/null) & fi
 if [ -n "${FTRACE:-}" ]; then (sleep 1.5; bash "$SCRATCH/ftrace_pf.sh" "$SRV_PID" "$SCRATCH/pf_$TAG.txt") & fi
-# 2. Deterministic greedy short-ctx (code, 1200 tok, thinking ON)
 curl -s -m 180 "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Implement a complete C++20 lock-free ring buffer with unit tests and explain memory ordering choices."}],"max_tokens":1200,"temperature":0.0}' \
   > "$SCRATCH/hc_${TAG}_short_g.json"
 
 mn1=$(awk '{print $10}' "/proc/$SRV_PID/stat"); for t in /proc/$SRV_PID/task/*; do echo "$(basename $t) $(awk '{print $10}' $t/stat) $(cat $t/comm)"; done > "$SCRATCH/thr1_$TAG.txt"; echo "[hc] vram_short=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader)"; echo "[hc] minflt short_code = $((mn1 - mn0))"
 if [ -z "${QUICK:-}" ]; then
-# 3. Deterministic greedy prose/math (1200 tok, thinking ON)
 curl -s -m 180 "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Write a thorough step-by-step derivation of the prime number theorem and Chebyshev bounds with numerical examples."}],"max_tokens":1200,"temperature":0.0}' \
   > "$SCRATCH/hc_${TAG}_math_g.json"
 
-# 4. Real stochastic sampling (temp=1.0, top_p=0.95, top_k=20, seed=42, smoke-budget)
 curl -s -m 240 "http://127.0.0.1:$PORT/v1/chat/completions" -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"List every prime number below 3000, then give their sum."}],"max_tokens":8192,"temperature":1.0,"top_p":0.95,"top_k":20,"seed":42,"thinking_budget_tokens":256,"chat_template_kwargs":{"reasoning_effort":"xhigh"}}' \
   > "$SCRATCH/hc_${TAG}_smoke_s.json"
 
-# 5. Deterministic greedy 76.4k long-ctx (1200 tok, thinking ON)
 python3 - "$SCRATCH/long_req.json" "$SCRATCH/long_req_greedy.json" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1]))
@@ -179,7 +171,6 @@ python3 - "$LOG" "$TAG" "$((mf1 - mf0))" "$gpu" "$SCRATCH" <<'PY'
 import hashlib, json, re, sys
 log_path, tag, majflt, gpu, scratch = sys.argv[1:]
 txt = open(log_path).read()
-# Parse each task's eval time, draft acceptance, graphs reused, prompt eval time
 tasks = {}
 for line in txt.splitlines():
     m = re.search(r'task (\d+) \| (.+)$', line)

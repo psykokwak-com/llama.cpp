@@ -160,7 +160,7 @@ static __global__ void dsv4_hc_pre(
 }
 
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
-// add: x is the sum x + x_add of the fused ADD that produced it
+
 template <bool has_comb, bool gated, typename T, bool add = false>
 static __global__ void dsv4_hc_post(
         const T * x,
@@ -460,7 +460,6 @@ static __device__ __forceinline__ float hc_mix_dot4(const int q, const float4 v)
     return w0*v.x + w1*v.y + w2*v.z + w3*v.w;
 }
 
-// sums v over the lanes of the warp, lane l returns the sum of v[l]
 static __device__ __forceinline__ float hc_mix_reduce_scatter(float (&v)[WARP_SIZE]) {
     const int lane = threadIdx.x % WARP_SIZE;
 #pragma unroll
@@ -476,8 +475,6 @@ static __device__ __forceinline__ float hc_mix_reduce_scatter(float (&v)[WARP_SI
     return v[0];
 }
 
-// A cluster of DSV4_HC blocks per HC_MIX_DOWN_ROWS rows of w_down, block s takes the K range of stream s and each warp a slice of it.
-// The dot products use x*w_norm, the norm of the stream scales them after the reduction.
 template <int nt>
 static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix_down_f32(
         const float * x, const float * w_norm, const char * w_down, float * rstd_out, float * lo_inject, float * lo_act,
@@ -609,9 +606,6 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix
 #endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 }
 
-// One block per HC_MIX_UP_E positions: the gate rows of those positions in every stream, then the gated mean over the streams.
-// Warp w takes rows w, w + HC_MIX_NWARPS, ... so the values of lo_act that a lane reads serve all of its rows.
-// The normed stream is x*w_norm*rstd, with rstd from the down kernel.
 static __device__ __forceinline__ void hc_mix_prefetch_l2(const hc_mix_prefetch & pf) {
 #if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
     int64_t total = 0;

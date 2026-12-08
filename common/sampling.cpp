@@ -251,7 +251,6 @@ struct common_sampler {
     // for rejection sampling; independent of the draft, or the target distribution is not preserved
     std::mt19937 rng;
 
-    // >0 when top_k <= 128 is the first active logit-modifying sampler in chain
     int32_t direct_top_k = 0;
     std::vector<llama_token> direct_top_k_ban;
 
@@ -916,7 +915,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->prev             = src->prev;
     dst->cur              = src->cur;
     dst->cur_p            = src->cur_p;
-    dst->cur_p.data       = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+    dst->cur_p.data       = src->cur_p.data ? dst->cur.data() : nullptr;
     dst->rng              = src->rng;
     dst->direct_top_k     = src->direct_top_k;
     dst->direct_top_k_ban = src->direct_top_k_ban;

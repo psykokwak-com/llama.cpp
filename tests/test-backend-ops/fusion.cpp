@@ -1143,7 +1143,7 @@ struct test_unary_scale_fusion : public test_case {
     }
 };
 
-// the hc mix of qwen4exp as build_hc_mix builds it: the grouped norm, the down|inject and up projections and the gated mean
+// the hc mix as qwen4exp's build_hc_mix builds it
 struct test_hc_mix : public test_case {
     const int64_t n_embd;
     const int64_t hc;
@@ -1161,7 +1161,7 @@ struct test_hc_mix : public test_case {
     bool run_whole_graph() override { return true; }
     std::vector<ggml_tensor *> fusion_test_nodes() override { return { lo_inject, mixed }; }
 
-    // the CPU and the unfused CUDA path quantize the activations to 8 bits, the fused kernels keep them in f32
+    // the CPU and unfused CUDA paths quantize activations to 8 bits, the fused kernels keep f32
     double max_nmse_err() override { return 2e-3; }
 
     std::string vars() override {
@@ -1197,8 +1197,7 @@ struct test_hc_mix : public test_case {
     }
 };
 
-// a qwen linear-attention layer from the conv input to the gated norm, as qwen4exp builds it: conv + silu, the q/k l2 norms, the
-// gate and beta, the gated delta net with its cache stores, and the gated rms norm of its output
+// qwen4exp's linear-attention layer from the conv input to the gated norm
 struct test_gdn_prep : public test_case {
     const int64_t H_k;
     const int64_t H;
@@ -1367,7 +1366,6 @@ struct test_gdn_prep : public test_case {
     }
 };
 
-// the sigmoid gate of a shared expert as qwen4exp builds it: y * sigmoid(w . x)
 struct test_shexp_gate : public test_case {
     const int64_t n_embd;
     const int64_t n_tokens;
@@ -2924,7 +2922,7 @@ struct test_set_rows_multi : public test_case {
             ggml_tensor * dst = ggml_view_2d(ctx, out, n_embd, n_rows, buf->nb[1], s == 0 ? 0 : block);
             out = ggml_set_rows(ctx, dst, src, idxs);
         }
-        // each block is a view of the previous result, which orders the writes; step back to the start of the row
+        // each block views the previous result to order the writes; step back to the row start
         out = ggml_view_2d(ctx, out, n_embd*n_src, n_rows, buf->nb[1], (size_t) 0 - (n_src - 1)*block);
         out = ggml_cpy(ctx, out, ggml_new_tensor_2d(ctx, type, n_embd*n_src, n_rows));
         ggml_set_name(out, "out");
@@ -4556,7 +4554,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_top_k_batch(5000, 3, 32, dep));
     }
 
-    // MMVQ (1-8 columns), MMQ_FEW (k >= 2048, n = 4..12), and MMQ (64 columns) paths; mixed weight types and q8_1 layouts
+    // MMVQ (1-8 columns), MMQ_FEW (k >= 2048, n = 4..12) and MMQ (64 columns) paths
     for (int mode : { 0, 1, 2 }) {
         for (int64_t n : { 1, 2, 3, 4, 5, 8, 64 }) {
             test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 64, n, 256, mode));
@@ -4564,7 +4562,7 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q4_K, GGML_TYPE_IQ4_XS, 128, 1, 512, mode));
         test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 128, 64, 512, mode));
         test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, 128, 256, mode));
-        // few-row MMQ (ne00 >= 8*QK_K = 2048): reuse within same layout, layout switch D4 <-> DS4, and overwrite invalidation
+        // few-row MMQ: reuse within a layout, the D4 <-> DS4 layout switch, and overwrite invalidation
         for (int64_t n : { 5, 12 }) {
             test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q4_K, GGML_TYPE_Q4_K, 64, n, 2048, mode));
             test_cases.emplace_back(new test_mul_mat_shared_src1(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, 64, n, 2048, mode));

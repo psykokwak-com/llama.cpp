@@ -10,7 +10,6 @@ M=c.execute("select start,end,bytes,copyKind,streamId from CUPTI_ACTIVITY_KIND_M
 R=c.execute("select start,end,nameId,globalTid from CUPTI_ACTIVITY_KIND_RUNTIME where start>=? and start<? order by start",(T0,T1)).fetchall()
 O=c.execute("select start,end,nameId,globalTid from OSRT_API where start>=? and start<? order by start",(T0,T1)).fetchall()
 out=[]
-# GPU segments: merge per stream with gap<15us
 segs=[]
 for s,e,n,st,g in K:
     if segs and segs[-1]['st']==st and s-segs[-1]['e']<15e3:
@@ -18,7 +17,6 @@ for s,e,n,st,g in K:
     else: segs.append(dict(s=s,e=e,st=st,n=1,first=strs.get(n),last=strs.get(n),busy=e-s,g={g}))
 for sg in segs: out.append((sg['s'],f"GPU s{sg['st']} {sg['n']:4d} kern {(sg['e']-sg['s'])/1e3:8.1f}us (busy {sg['busy']/1e3:7.1f}) graphs={sorted(x for x in sg['g'] if x) [:3]} {sg['first']} .. {sg['last']}"))
 for s,e,b,k,st in M: out.append((s,f"GPU s{st} MEMCPY {ck.get(k,'?').replace('CUDA_MEMCPY_KIND_','')} {b}B {(e-s)/1e3:.1f}us"))
-# CPU runtime: merge consecutive same-name calls
 tids=collections.Counter(r[3] for r in R); 
 prev=None
 for s,e,n,t in R:

@@ -90,10 +90,9 @@ using llama_memory_ranges = std::vector<llama_memory_range>;
 // Prefetch the host pages covering these memory ranges.
 void llama_prefetch(llama_memory_ranges mr);
 
-// Map the pages of [addr, addr + size) in the background, so reading them does not fault.
-// Without read_missing it never reads from the disk: a range that is not resident yet is retried until it is.
-// With read_missing it reads the whole range, then keeps reading back what the kernel reclaims.
+// Fault in the pages of [addr, addr + size) in the background. With read_missing, read the whole range and keep
+// re-reading what the kernel reclaims; without it, never read the disk and retry until the range is resident.
 void llama_populate_resident_async(const void * addr, size_t size, bool read_missing);
 
-// MemAvailable of the system in bytes, 0 where it is not known.
+// MemAvailable in bytes, 0 if unknown.
 uint64_t llama_mem_available();

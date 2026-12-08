@@ -185,7 +185,6 @@ DECL_FATTN_COMBINE(512);
 #if !defined(GGML_USE_MUSA)
 
 static __device__ __forceinline__ bool fattn_half_bits_is_finite(const uint16_t bits) {
-    // IEEE 754 binary16: exponent mask 0x7C00 is all-1s iff +/-inf or NaN.
     return (bits & 0x7C00u) != 0x7C00u;
 }
 
@@ -340,7 +339,6 @@ static void launch_mask_to_sparse_indices(
     }
 }
 
-// Pass 1 of multi-block sparse mask compaction: count selected columns per chunk in parallel across SMs.
 template <int ncols1, bool oob, bool vec>
 __launch_bounds__(256, 2)
 static __global__ void flash_attn_mask_count_chunks(
@@ -430,7 +428,6 @@ static __global__ void flash_attn_mask_count_chunks(
     ggml_cuda_pdl_lc();
 }
 
-// Pass 2 of multi-block sparse mask compaction: prefix-sum chunk counts and scatter selected indices in ascending order.
 template <int ncols1, bool oob, bool vec>
 __launch_bounds__(256, 2)
 static __global__ void flash_attn_mask_compact_chunks(
@@ -489,12 +486,10 @@ static __global__ void flash_attn_mask_compact_chunks(
     if (chunk == 0 && tid == 0) {
         counts_ptr[list_idx] = count;
     }
-    // Distribute trailing -1 padding across all chunks instead of bottlenecking chunk 0.
     for (int i = count + chunk * blockDim.x + tid; i < n_kv_max; i += n_chunks * blockDim.x) {
         indices[i] = -1;
     }
 
-    // Empty chunks (most chunks for sparse masks) and chunks past n_kv_max exit without touching mask memory.
     if (my_count_s == 0 || row_count >= n_kv_max) {
         __syncthreads();
         ggml_cuda_pdl_lc();

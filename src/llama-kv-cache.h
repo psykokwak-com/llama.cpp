@@ -18,8 +18,7 @@ struct llama_context;
 // llama_kv_cache
 //
 
-// pads n with a step of max(n_min, bit_floor(n) / 8): a growing cache changes the graph shape 8 times per doubling
-// instead of every n_min cells, and each change costs a graph rebuild plus a CUDA graph capture
+// coarser steps as the cache grows: each graph shape change costs a rebuild plus a CUDA graph capture
 inline uint32_t llama_kv_pad(uint32_t n, uint32_t n_min) {
     uint32_t step = n_min;
     while ((uint64_t) step * 16 <= n) {

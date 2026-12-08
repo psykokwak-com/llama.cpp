@@ -117,7 +117,6 @@ public:
 
     virtual void set_input(const llama_ubatch * ubatch) = 0;
 
-    // the input data depends on the token ids of the ubatch
     virtual bool reads_tokens() const { return false; }
 
     // return true if the resulting input tensors using the provided graph parameters would be

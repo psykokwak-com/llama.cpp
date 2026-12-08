@@ -32,7 +32,6 @@ static constexpr int MMQ_FEW_MAX_NCG = 3;  // max. number of column groups
 static constexpr int MMQ_FEW_NROWS   = 16; // src0 rows of one MMA tile
 static constexpr int MMQ_FEW_NWARPS  = 4;
 
-// Long rows on few tiles: the warps of a tile go to a cluster of CUDA blocks, each with a deeper ring.
 #if defined(GGML_USE_HIP)
 static constexpr int MMQ_FEW_NCL = 1;
 #else
@@ -68,7 +67,7 @@ static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const 
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ? MMQ_Q8_1_DS_LAYOUT_DS4 : MMQ_Q8_1_DS_LAYOUT_D4;
 }
 
-// Units of 256 values per ring stage: 1 for Q6_K, 3 column groups (fewer free registers), 32-row tiles (2 blocks per SM), or single_unit (wide Q8_0), else 2.
+// 1 for Q6_K, 3 column groups (fewer free registers), 32-row tiles (2 blocks per SM) or single_unit (wide Q8_0), else 2.
 // fp4: NVFP4 with 4-bit src1, which has enough free registers for 2 units with 3 column groups.
 // F8_E4M3: 1 unit, else a block needs 72 KB of shared memory and only one fits into an SM.
 static constexpr __host__ __device__ int mmq_few_nunits_stage(const ggml_type type, const int ncg, const int nmt, const bool fp4, const bool single_unit = false) {
@@ -123,8 +122,7 @@ static constexpr __host__ __device__ bool mmq_few_ksplit(const bool has_ids, con
     return !has_ids || nunits >= 2*MMQ_FEW_NWARPS;
 }
 
-// A warp iterates over its units with a stride, the ring needs no more stages than the iterations of the first warp.
-// Short rows then take less shared memory and more blocks fit into an SM.
+// The ring needs no more stages than the first warp has iterations, so short rows take less shared memory.
 static constexpr __host__ __device__ int mmq_few_niter(const ggml_type type, const int ncg, const int nmt, const bool fp4,
         const bool has_ids, const int nunits, const bool single_unit = false) {
     const int iu_step = (mmq_few_ksplit(has_ids, nunits) ? MMQ_FEW_NWARPS : 1)*mmq_few_nunits_stage(type, ncg, nmt, fp4, single_unit);
@@ -147,7 +145,6 @@ static constexpr __host__ __device__ int mmq_few_nbytes_shared_used(const ggml_t
 
 #if defined(CP_ASYNC_AVAILABLE)
 
-// With a cluster, the partial sums of the warps go to the shared memory of the first CUDA block of the tile.
 template <int ncl>
 static __device__ __forceinline__ void mmq_few_sync() {
     if constexpr (ncl > 1) {
@@ -793,7 +790,7 @@ static __device__ __forceinline__ void mmq_few_write_back(
 
 // has_ids: MUL_MAT_ID, blockIdx.y is a pair of quantize_mmq_few_id_q8_1, its expert is the src0 channel and dst dims 1 and 2 are slot and token.
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
-// glu: the tile rows 0-7 are rows of x_gate and the rows 8-15 the same rows of x, dst is glu(x_gate, x). The sum of a row does not depend on the other rows of its tile.
+// glu: the tile rows 0-7 are rows of x_gate and the rows 8-15 the same rows of x. The sum of a row does not depend on the other rows of its tile.
 template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, int ncl, bool single_unit = false, bool glu = false>
 __launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_q_few(
@@ -830,7 +827,6 @@ static __global__ void mul_mat_q_few(
     extern __shared__ char data_mmq_few[];
     char * ring = data_mmq_few + threadIdx.y*mmq_few_nstages_used(type, ncg, nmt, fp4, has_ids, nunits, ncl, single_unit)*nbytes_stage;
 
-    // the warps of a tile in the order of the CUDA blocks of its cluster
     const int  warp     = (ncl > 1 ? blockIdx.x % ncl : 0)*(nwarps/ncl) + threadIdx.y;
     const bool ksplit   = mmq_few_ksplit(has_ids, nunits);
     const int  row0_blk = glu ? blockIdx.x*(MMQ_FEW_NROWS/2) : (blockIdx.x/ncl)*(ksplit ? nrows : nwarps*nrows);
@@ -929,7 +925,7 @@ static __global__ void mul_mat_q_few(
     float sum[nmt][ncg][4] = {{{0.0f}}};
 
     if constexpr (single_unit) {
-        // Preserve exact paired unit order of nunits_stage==2 (2*w, 2*w+1, 8+2*w, ...) so sums stay bit-exact.
+        // Same unit order as nunits_stage==2, so the sums stay bit-exact.
         auto iu_at = [&](const int it) -> int {
             return (it >> 1)*(2*nwarps) + 2*warp + (it & 1);
         };
@@ -1525,7 +1521,6 @@ static bool mmq_few_use_cluster(const ggml_type type, const int ncg, const int n
     return mode == 2 || ntiles*MMQ_FEW_NCL <= nsm;
 }
 
-// Q8_0 with more tiles than 2 waves: one unit per ring stage.
 static bool mmq_few_use_single_unit(const ggml_type type, const int ncg, const int nmt, const int nunits, const int64_t nrows_x) {
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     const int64_t ntiles = (nrows_x + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS;
@@ -1533,7 +1528,7 @@ static bool mmq_few_use_single_unit(const ggml_type type, const int ncg, const i
 }
 
 // MUL_MAT_ID: grid y is the pairs, the kernel takes the expert from the pair and does not use the channel and sample ratios.
-// glu: x_gate is the gate src0, dst the glu output; the rows are split into ring stages like without glu, so the sums do not change.
+// glu: the rows are split into ring stages like without glu, so the sums do not change.
 template <ggml_type type, int ncg, int nmt, bool has_ids = false, bool fp4 = false, int ncl = 1, bool single_unit = false, bool glu = false>
 static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
         const int4 * src1_q, const float * y_scale, const float * x_scale, cudaStream_t stream, const int * pairs = nullptr, const int npairs_max = 0,
@@ -1769,7 +1764,6 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         return;
     }
 
-    // fusion: the scale of an NVFP4 or F8_E4M3 src0, or a gate src0 with a glu (see ggml_cuda_should_fuse_mul_mat_q_few)
     const ggml_tensor * x_scale = fusion ? fusion->x_scale : nullptr;
     const ggml_tensor * x_gate  = fusion ? fusion->gate    : nullptr;
     GGML_ASSERT(!fusion || (!ids && !fusion->x_bias && !fusion->gate_bias && !fusion->gate_scale &&

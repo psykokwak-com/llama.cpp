@@ -149,7 +149,6 @@ static __device__ constexpr int calc_experts_per_thread(int n_experts, int warp_
     return n_experts / warp_size + 1;
 }
 
-// gating, top-k, normalization and writes of one row held by one warp (threadIdx.x is the lane)
 template <int n_experts, bool has_bias, int experts_per_thread>
 static __device__ __forceinline__ void topk_moe_select(float (&wt)[experts_per_thread],
                                                        float *               weights,
@@ -225,14 +224,13 @@ static __device__ __forceinline__ void topk_moe_select(float (&wt)[experts_per_t
         output_weights[i] = 0.f;
     }
 
-    // bit i of removed: the expert of slot i is already selected, it counts as -INFINITY
     static_assert(experts_per_thread <= 32, "removed holds one bit per slot");
     uint32_t removed = 0;
 
     if (!config.late_trigger) {
         ggml_cuda_pdl_lc();
     }
-    // the slot of output_weights is the unrolled kb, so that the arrays stay in registers
+    // indexing output_weights by the unrolled kb keeps the arrays in registers
 #pragma unroll
     for (int kb = 0; kb < experts_per_thread; kb++) {
         if (kb * warp_size >= n_expert_used) {
@@ -403,7 +401,6 @@ __global__ void topk_moe_cuda(const float *         logits,
 #define MOE_ROUTER_MAX_ITER   4
 
 // The router MUL_MAT computes each logit as mul_mat_vec_f does with 256 threads, so the logits match the unfused path bit for bit.
-// Blocks 0 .. ncols_dst*niter-1 also quantize src1 to q8_1 as quantize_q8_1 does. The last block to finish runs the top-k.
 // It launches its dependents only on exit: an early expert MUL_MAT_ID fills every SM and stalls a concurrent shared expert branch.
 template <int ncols_dst, int n_experts>
 __launch_bounds__(MOE_ROUTER_BLOCK_SIZE, 1)
@@ -740,9 +737,9 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 #define MOE_ROUTER_MAX_NCOLS 4096
 
 struct ggml_cuda_moe_router_state {
-    unsigned int * counters    = nullptr; // one per stream, each last block resets its counter to 0
+    unsigned int * counters    = nullptr; // one per stream, reset to 0 by each last block
     block_q8_1 *   q8_1        = nullptr;
-    const void *   src1_data   = nullptr; // the src1 that q8_1 holds
+    const void *   src1_data   = nullptr;
     size_t         src1_nbytes = 0;
     int64_t        ne10        = 0;
     int64_t        nrows       = 0;

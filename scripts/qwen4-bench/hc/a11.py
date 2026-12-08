@@ -5,14 +5,13 @@ gl=[r for r in rt if r[2].startswith('cudaGraphLaunch')]
 tid=collections.Counter(r[3] for r in gl).most_common(1)[0][0]
 print("decode tid",tid,"graphlaunches",len(gl))
 ts=[r[0] for r in gl if r[3]==tid]
-# find densest 1.5 s window = decode of request 2
-best=(0,0)
+densest=(0,0)
 j=0
 for i in range(len(ts)):
     while ts[i]-ts[j]>8e9: j+=1
-    if i-j>best[0]: best=(i-j,j)
-t0=ts[best[1]]; t1=t0+8e9
-print("window",t0/1e9,t1/1e9,"launches",best[0])
+    if i-j>densest[0]: densest=(i-j,j)
+t0=ts[densest[1]]; t1=t0+8e9
+print("window",t0/1e9,t1/1e9,"launches",densest[0])
 os_=db.execute("""select o.start,o.end,s.value,o.globalTid from OSRT_API o join StringIds s on s.id=o.nameId where o.start>=? and o.end<=? order by o.start""",(t0,t1)).fetchall()
 by=collections.defaultdict(lambda:[0,0.0])
 for s,e,n,g in os_:

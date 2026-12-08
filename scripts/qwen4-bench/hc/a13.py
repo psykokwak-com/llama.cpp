@@ -10,13 +10,12 @@ for s,e in sorted(k+m):
     if busy and s<=busy[-1][1]: busy[-1][1]=max(busy[-1][1],e)
     else: busy.append([s,e])
 syncs=[r for r in api if r[2].startswith('cudaStreamSynchronize')]
-# cycle = from end of a verify sync to next; detect verify syncs as those following the burst of >=10 graph launches
 gls=[r[0] for r in api if r[2].startswith('cudaGraphLaunch')]
-ver=[]
+verify_syncs=[]
 for i in range(1,len(syncs)):
     n=bisect.bisect(gls,syncs[i][0])-bisect.bisect(gls,syncs[i-1][1])
-    if n>=10: ver.append(syncs[i])
-cyc=[(ver[i][1],ver[i+1][1]) for i in range(len(ver)-1) if 4e6<ver[i+1][1]-ver[i][1]<12e6]
+    if n>=10: verify_syncs.append(syncs[i])
+cyc=[(verify_syncs[i][1],verify_syncs[i+1][1]) for i in range(len(verify_syncs)-1) if 4e6<verify_syncs[i+1][1]-verify_syncs[i][1]<12e6]
 os_=db.execute("select o.start,o.end,s.value from OSRT_API o join StringIds s on s.id=o.nameId where o.start>=? and o.end<=? and o.globalTid=? order by o.start",(t0,t1,tid)).fetchall()
 bs=[b[0] for b in busy]
 cat=collections.Counter(); idle=0; per=0; ioc=0

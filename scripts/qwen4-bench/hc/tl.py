@@ -25,5 +25,4 @@ for i,e in enumerate(ev):
         if j<len(ev) and ev[j][0]-e[1]>float(sys.argv[6])*1e3: hits.append(i)
 print(len(hits),"hits")
 i=hits[nth]
-# walk back to find ~3 graphs before
 show(max(0,i-int(sys.argv[7])), i+int(sys.argv[8]))

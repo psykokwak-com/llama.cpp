@@ -5,7 +5,6 @@ gcol='graphExecId' if 'graphExecId' in cols else ('graphId' if 'graphId' in cols
 q=f"select k.start,k.end,s.value,{('k.'+gcol) if gcol else '0'},k.gridX*k.gridY*k.gridZ,k.blockX*k.blockY*k.blockZ from CUPTI_ACTIVITY_KIND_KERNEL k join StringIds s on s.id=k.shortName where k.start>=? and k.end<=? order by k.start"
 ks=db.execute(q,(t0,t1)).fetchall()
 per_exec=collections.Counter(k[3] for k in ks)
-# graph execs: the target's are those with the largest kernels-per-launch; split by the median of per-exec kernel totals
 launch_sizes=collections.defaultdict(list)
 cur=None;n=0
 for k in ks:

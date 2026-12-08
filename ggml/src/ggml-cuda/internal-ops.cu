@@ -1086,8 +1086,6 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
-// DFlash2 dynamic grouped causal conv within each block_size tokens:
-//   dst[c, t] = sum_{tap=0..min(K, t%B + 1)-1} (dynamic[g, tap, side, t] + base[c, tap, side]) * hidden[c, t - tap]
 static __global__ void dflash2_conv_f32(
         const float * hidden_ptr,
         const float * dynamic_ptr,
@@ -1182,8 +1180,6 @@ static bool ggml_cuda_internal_is_weight(const ggml_tensor * t) {
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
 }
 
-// Fast vectorized K=2 DFlash2 conv: 1 thread per (c4, t), no t-loop, 64 threads/block (40 blocks for H=2048, T=5).
-// Preloads base (when constant) and hidden (when proven ready before previous MUL_MAT) before pdl_sync().
 template <bool preload_base, bool preload_hidden>
 static __global__ void dflash2_conv_f32_k2_vec4(
         const float4 * __restrict__ hidden,
@@ -1253,9 +1249,7 @@ static __global__ void dflash2_conv_f32_k2_vec4(
     dst[t * H4 + c4] = make_float4(sx, sy, sz, sw);
 }
 
-// Single-CTA fused DFlash2 conv (K=2, vec4) + residual ADD + RMS_NORM + MUL(weight) for T <= 8.
-// Loads base, w_norm, and hidden once per channel, synchronizes all reads before any write so
-// add_dst/mul_dst may freely alias hidden/dynamic/res, and performs all T reductions in one barrier.
+// all reads finish before any write, so add_dst/mul_dst may alias hidden/dynamic/res
 template <int block_size, bool preload_prev, bool write_add>
 static __global__ void dflash2_conv_add_rms_norm_mul_f32_k2_vec4_small_t(
         const float4 * __restrict__ hidden,
@@ -1380,7 +1374,7 @@ static __global__ void dflash2_conv_add_rms_norm_mul_f32_k2_vec4_small_t(
         }
     }
 
-    // One barrier finishes both the warp reductions AND all reads before any potentially-aliasing store.
+    // this barrier also finishes all reads before any store that may alias them
     __syncthreads();
 
 #pragma unroll
@@ -1410,10 +1404,8 @@ static __global__ void dflash2_conv_add_rms_norm_mul_f32_k2_vec4_small_t(
     }
 }
 
-// Multi-CTA fused DFlash2 conv (K=2, vec4) + residual ADD + RMS_NORM + MUL(weight).
-// When use_cluster is true (SM90+, T <= 8, aliasing outputs), CTAs form a (T,1,1) cluster and use a split
-// cluster barrier overlapping block_reduce so all input reads across all T CTAs retire before any output store.
-// Matches norm.cu rms_norm_f32 block_size and block_reduce<SUM, block_size> order bit-for-bit.
+// use_cluster (aliasing outputs): a split cluster barrier around block_reduce retires the input reads of all T CTAs before any output store
+// bit-exact with norm.cu rms_norm_f32: same block_size and block_reduce<SUM, block_size> order
 template <int block_size, bool preload_prev, bool write_add, bool use_cluster>
 static __global__ void dflash2_conv_add_rms_norm_mul_f32_k2_vec4(
         const float4 * __restrict__ hidden,
@@ -1899,7 +1891,6 @@ static __global__ void dflash2_lattice_f32(
     const int       n_pred = p == 1 ? 1 : top_k;
     const int       chunks = (rank + DFLASH2_LATTICE_CHUNK - 1) / DFLASH2_LATTICE_CHUNK;
 
-    // Fetch raw candidate/predecessor ids in parallel across threads before loading table chunks
     for (int idx = threadIdx.x; idx < top_k + n_pred; idx += blockDim.x) {
         if (idx < top_k) {
             const int32_t raw_c = cand_p[idx];
@@ -1916,7 +1907,7 @@ static __global__ void dflash2_lattice_f32(
     }
     __syncthreads();
 
-    // Overlap unary logit gathers with the scattered table chunk reads when idle threads are available
+    // the unary logit gathers share this loop to overlap the scattered table chunk reads
     const int n_chunks = (top_k + n_pred) * chunks;
     for (int w = threadIdx.x; w < n_chunks + top_k; w += blockDim.x) {
         if (w < n_chunks) {
@@ -1935,7 +1926,6 @@ static __global__ void dflash2_lattice_f32(
     }
     __syncthreads();
 
-    // All top_k * top_k dot products run together in a single wave across all threads
     const int n_pairs = top_k * top_k;
     for (int idx = threadIdx.x; idx < n_pairs; idx += blockDim.x) {
         const int     j  = idx % top_k;

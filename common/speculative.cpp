@@ -1734,7 +1734,6 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
     }
 
-    // the noise block of seq_id queued behind a device gate at placeholder positions, committed by the next draft()
     llama_seq_id early_seq = -1;
 
     bool draft_early(llama_seq_id seq_id, llama_pos pos) override {

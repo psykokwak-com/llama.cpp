@@ -51,7 +51,6 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
 
-// Fused DFlash2 conv (side=0/1, K=2, vec4) + residual ADD + RMS_NORM + MUL(weight)
 bool ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_supported(
         const ggml_tensor * conv,
         const ggml_tensor * add,

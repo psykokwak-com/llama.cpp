@@ -875,10 +875,9 @@ static bool ggml_cuda_bias_has_dst_strides(const ggml_tensor * bias, const ggml_
     return true;
 }
 
-// The non-delayed topk-moe nodes after the router MUL_MAT at i: ops starts with GGML_OP_MUL_MAT, out_nodes are absolute node indices.
 struct ggml_cuda_topk_moe_plan {
     std::vector<ggml_op> ops;
-    int                  out_nodes[2] = { -1, -1 }; // ids, weights
+    int                  out_nodes[2] = { -1, -1 };
     ggml_tensor *        weights      = nullptr;
     ggml_tensor *        ids          = nullptr;
     const ggml_tensor *  bias         = nullptr;
@@ -888,7 +887,7 @@ struct ggml_cuda_topk_moe_plan {
 
 static void ggml_cuda_topk_moe_build_plan(const ggml_cgraph * cgraph, int i, const ggml_cuda_topk_moe_args & args, ggml_cuda_topk_moe_plan & plan) {
     std::vector<ggml_op> & ops = plan.ops;
-    ops.reserve(15);  // max ops; avoids gcc -Wstringop-overflow false positive
+    ops.reserve(15);  // avoids a gcc -Wstringop-overflow false positive
     ops.push_back(GGML_OP_MUL_MAT);
     if (args.sigmoid) {
         ops.insert(ops.end(), { GGML_OP_UNARY });
@@ -2067,9 +2066,6 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
 }
 
 // try and fuse nodes and return the number of nodes to skip
-// the hc mix of qwen4exp: RMS_NORM, MUL(norm), RESHAPE, RESHAPE, MUL_MAT(down|inject), SCALE, VIEW(down), UNARY(SILU), MUL_MAT(up),
-// RESHAPE, DSV4_HC_PRE(gated); the SCALE stays an output for the inject rows that the HC_POST reads later
-// the device weights of the matmuls between a hc mix and the next hc_post, up to GGML_CUDA_HC_MIX_PREFETCH_KB in all
 static hc_mix_prefetch ggml_cuda_hc_mix_find_prefetch(const ggml_cgraph * cgraph, int j0) {
     static const int64_t cap = (getenv("GGML_CUDA_HC_MIX_PREFETCH_KB") ? atoll(getenv("GGML_CUDA_HC_MIX_PREFETCH_KB")) : 4096)*1024;
 
@@ -2180,8 +2176,6 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_
 }
 
 
-// the ADD of the two halves of the qwen4exp ffn output, then the gated hc_post that reads it: [VIEW,] [SCALE,] SIGMOID, SCALE, DSV4_HC_POST.
-// hc_post reads the two sources of the ADD and sums them itself. Returns the length of the gate chain and sets g0 to its first node.
 static int ggml_cuda_match_add_hc_post(const ggml_cgraph * cgraph, int i, bool allocated, int & g0) {
     const ggml_tensor * add = cgraph->nodes[i];
     if (add->op != GGML_OP_ADD || i + 1 >= cgraph->n_nodes) {
@@ -2247,12 +2241,6 @@ static int ggml_cuda_try_fuse_add_hc_post(ggml_backend_cuda_context * cuda_ctx, 
     return g0 + ng - i;
 }
 
-// the nodes of a qwen linear-attention layer around its gated delta net that ggml_cuda_op_gated_delta_net_prep runs:
-// prep: CONT(TRANSPOSE(cols)), SSM_CONV, UNARY(SILU), the q, k, v VIEWs, RMS_NORM and SCALE of q and k, the VIEW of the raw
-// alpha, ADD(dt), UNARY(SOFTPLUS), MUL(a), RESHAPE, the VIEW of the raw beta, UNARY(SIGMOID)
-// post: VIEW of the gdn output, RMS_NORM, MUL(norm weight), UNARY(SIGMOID) of the z VIEW, MUL
-// with_concat: also the CONCAT that builds the conv input from the conv window and the new inputs, its TRANSPOSE, and
-// the CPY of its last rows into the conv state
 static bool ggml_cuda_match_gdn_prep(const ggml_cgraph * cgraph, int j, ggml_cuda_gdn_prep & m,
                                      std::vector<const ggml_tensor *> & prep, std::vector<const ggml_tensor *> & post,
                                      bool with_concat) {
@@ -2396,7 +2384,6 @@ static bool ggml_cuda_gdn_prep_enabled(int device) {
     return !disabled && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_HOPPER;
 }
 
-// the first prep node when only the prep nodes and views of other tensors come before the gated delta net at j, else -1
 static int ggml_cuda_gdn_prep_first_impl(const ggml_cgraph * cgraph, int j, ggml_cuda_gdn_prep & m, std::vector<const ggml_tensor *> & post,
                                          bool with_concat) {
     std::vector<const ggml_tensor *> prep;
@@ -2443,7 +2430,6 @@ int ggml_cuda_gdn_prep_first(int device, const ggml_cgraph * cgraph, int j) {
     return ggml_cuda_gdn_prep_first_impl(cgraph, j, m, post);
 }
 
-// moves the prep nodes of each gated delta net right before it, and keeps the inputs of the fused kernel alive until its output
 static void ggml_cuda_gdn_prep_group(int device, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     if (!ggml_cuda_gdn_prep_enabled(device)) {
         return;
@@ -2513,7 +2499,6 @@ static void ggml_cuda_gdn_prep_group(int device, ggml_cgraph * cgraph, ggml_back
     }
 }
 
-// the fused gated delta net of a qwen linear-attention layer, from the CONT of the conv input to the gated norm
 static int ggml_cuda_try_fuse_gdn_prep(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if ((cgraph->nodes[i]->op != GGML_OP_CONT && cgraph->nodes[i]->op != GGML_OP_CONCAT) ||
         !ggml_cuda_gdn_prep_enabled(cuda_ctx->device)) {
@@ -2552,7 +2537,6 @@ static int ggml_cuda_try_fuse_gdn_prep(ggml_backend_cuda_context * cuda_ctx, ggm
         return 0;
     }
 
-    // the nodes that the fused kernel does not write, and the views of them, must have no users after it
     const auto in_span = [&](const ggml_tensor * t) {
         while (t->view_src != nullptr) {
             t = t->view_src;
@@ -2633,7 +2617,6 @@ static int ggml_cuda_try_fuse_gdn_prep(ggml_backend_cuda_context * cuda_ctx, ggm
     return e - i;
 }
 
-// the sigmoid gate of a shared expert: MUL_MAT(w vector, x), UNARY(SIGMOID), MUL(y, gate)
 static int ggml_cuda_try_fuse_sigmoid_dot_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     static constexpr ggml_op ops[] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL };
     if (i + 3 > cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL_MAT || cgraph->nodes[i + 1]->op != GGML_OP_UNARY ||
@@ -2663,7 +2646,6 @@ static int ggml_cuda_try_fuse_sigmoid_dot_mul(ggml_backend_cuda_context * cuda_c
     return 2;
 }
 
-// independent single-row argmaxes, e.g. one per sampled output row, run as one batched launch
 static int ggml_cuda_try_fuse_argmax_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
     if (!ggml_cuda_argmax_rows_supported(node)) {
@@ -2791,8 +2773,7 @@ static int ggml_cuda_try_fuse_set_rows_multi(ggml_backend_cuda_context * cuda_ct
     return last - i;
 }
 
-// The routed MoE output of a concurrent region only feeds the ADD that joins the region, so the weighted reduction
-// waits for the join and adds the other branch there; the sum is the same as the reduction followed by the ADD.
+// the routed output only feeds the join ADD, and adding the other branch in the reduction gives the same sum
 static bool ggml_cuda_defer_moe_weighted_reduction(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * first,
         const ggml_cuda_moe_weighted_reduction_match & match) {
     static const bool disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_MOE_REDUCTION_JOIN_FUSION"); return env != nullptr && atoi(env) != 0; }();
@@ -3111,7 +3092,6 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // router MUL_MAT + topk-moe
     if (node->op == GGML_OP_MUL_MAT && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->src[0] == node &&
             (cgraph->nodes[i + 1]->op == GGML_OP_UNARY || cgraph->nodes[i + 1]->op == GGML_OP_SOFT_MAX)) {
         ggml_cuda_topk_moe_args args;
@@ -3623,19 +3603,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
     ggml_cuda_set_device(cuda_ctx->device);
     ggml_cuda_gdn_prep_group(cuda_ctx->device, cgraph, params);
-    // the layers that the gdn prep kernel takes keep its node order
-    std::unordered_set<const ggml_tensor *> gdn_prep_nodes;
+    std::unordered_set<const ggml_tensor *> fixed_order_nodes;
     for (int j = 0; j < cgraph->n_nodes; ++j) {
         if (cgraph->nodes[j]->op != GGML_OP_GATED_DELTA_NET) {
             continue;
         }
         const int first = ggml_cuda_gdn_prep_first(cuda_ctx->device, cgraph, j);
         for (int k = first; first >= 0 && k <= j; ++k) {
-            gdn_prep_nodes.insert(cgraph->nodes[k]);
+            fixed_order_nodes.insert(cgraph->nodes[k]);
         }
     }
     for (int i = 0; i < cgraph->n_nodes; ++i) {
-        if (gdn_prep_nodes.count(cgraph->nodes[i]) != 0) {
+        if (fixed_order_nodes.count(cgraph->nodes[i]) != 0) {
             continue;
         }
         ggml_cuda_gather_ssm_conv_state(cgraph, i, params);

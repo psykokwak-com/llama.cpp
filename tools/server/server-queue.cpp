@@ -240,8 +240,8 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
 
     QUE_DBG("%s", "yielding to queue\n");
 
-    // the worker is woken only for a task it can serve: the NEXT_RESPONSE task that drives the slots is queued
-    // during every decode, and waking the worker just to decline it costs two thread handoffs per yield
+    // wake the worker only for a task it can serve: NEXT_RESPONSE is queued during every decode, and waking
+    // the worker just to decline it costs two thread handoffs per yield
     bool wake_worker = false;
     {
         std::unique_lock<std::mutex> lock(mutex_tasks);
@@ -267,7 +267,6 @@ void server_queue::yield_to_queue(std::function<void()> && work) {
     {
         std::unique_lock<std::mutex> lock(mutex_tasks);
 
-        // the yield is over, wait for the worker only if it was actually woken
         worker.yielding = false;
         if (worker.busy) {
             condition_tasks.notify_all();

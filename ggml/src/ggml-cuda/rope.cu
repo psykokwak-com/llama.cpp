@@ -1055,8 +1055,7 @@ void ggml_cuda_op_rms_norm_mul_rope_fused(ggml_backend_cuda_context & ctx,
     }
 }
 
-// get_rows + the kpool-1 member adds + scale + rms_norm*w + multi rope + set_rows of a q4_0/q8_0 cache, one warp per
-// pool, each step written as the unfused kernel writes it so the pooled keys stay bit-identical
+// each step is written as the unfused kernel writes it, so the pooled keys stay bit-identical
 template <typename block_t>
 static __device__ __forceinline__ float4 qsa_pool_load4(const block_t * b, const int j);
 

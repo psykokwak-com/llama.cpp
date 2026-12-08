@@ -34,7 +34,7 @@ enum server_task_type {
     SERVER_TASK_TYPE_TTS,
 };
 
-// while a decode runs, the queue worker only serves tasks that read the server state
+// only tasks that read the server state may run during a decode
 inline bool server_task_runs_while_yielding(server_task_type type) {
     return type == SERVER_TASK_TYPE_METRICS || type == SERVER_TASK_TYPE_SLOT_GET;
 }

@@ -699,7 +699,6 @@ struct gdn_prep_args {
     float         eps_q, scale_q, eps_k, scale_k, eps_o;
 };
 
-// one CTA per (v head, seq, gdnp_cols columns), the gdnp_nz CTAs of a head form a cluster for the gated norm
 template <bool replay, bool preload_state>
 __global__ void __launch_bounds__(gdnp_nwarps*WARP_SIZE, 2)
 gated_delta_net_prep_f32(const float * curr_state, float * state, const int H, const int T, const float scale,
@@ -895,8 +894,7 @@ gated_delta_net_prep_f32(const float * curr_state, float * state, const int H, c
         }
     }
 
-    // Launch dependents (quantize + ssm_out) after state store so cluster scheduling and state HBM traffic
-    // finish uncontended, while still overlapping quantize + ssm_out weight preload with the T loop.
+    // after the state store, so cluster scheduling and state traffic finish uncontended while the dependents' preload overlaps the T loop
     ggml_cuda_pdl_lc();
 
     for (int t = 0; t < T; t++) {
@@ -993,7 +991,7 @@ gated_delta_net_prep_f32(const float * curr_state, float * state, const int H, c
         return;
     }
 
-    // a q8_1 block spans the columns of an even CTA and the next one, which pushes its outputs into the even one
+    // a q8_1 block spans the columns of two CTAs: the odd CTA pushes its outputs into the even one
     __shared__ __align__(16) float q8s[gdnp_max_t][2*gdnp_cols];
     const unsigned int rank = cluster.block_rank();
     __syncthreads();

@@ -1193,7 +1193,6 @@ private:
 
     common_speculative_ptr spec;
 
-    // the target batch queued behind a device gate while the drafter runs, see early_launch()
     common_batch gate_batch;
     int32_t      gate_first_only_slot = -1;
 
@@ -1234,8 +1233,7 @@ private:
         return &slot;
     }
 
-    // queue the target decode of the sampled token and n_max placeholder draft tokens behind a device gate,
-    // decode() releases it with the real draft, so the target starts as soon as the draft is known
+    // gate the target decode on placeholder draft tokens so it starts as soon as decode() releases it with the real draft
     void early_launch(server_slot & slot) {
         if (!gate_batch.batch) {
             gate_batch = common_batch(ctx_tgt);
@@ -5180,9 +5178,7 @@ private:
                 ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             }
             common_spec_prof_mark(COMMON_SPEC_PROF_TGT_LAUNCHED);
-            // When DFlash reads target features from the device buffer, queue embd-inject onto
-            // ctx_dft's stream BEFORE blocking on ctx_tgt so the GPU runs embd-inject immediately
-            // when ctx_tgt finishes, overlapping it with host sampling.
+            // queue embd-inject before blocking on ctx_tgt, so it runs right after the target, beside host sampling
             if (ret == 0 && spec && ctx_dft && llama_supports_embd_row(ctx_dft)) {
                 spec_ok  = common_speculative_process(spec.get(), batch.view);
                 spec_ran = true;
@@ -5447,7 +5443,7 @@ private:
 
             // verify and try to accept the draft
             {
-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+                // recurrent snapshots only cover up to n_rs_seq + 1 tokens, so a longer draft uses the checkpoint
                 const bool use_ckpt_tgt =
                     ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
                     (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));

@@ -1948,7 +1948,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         return type == GGML_TYPE_BF16 && gated ? 1e-4 : test_case::max_nmse_err();
     }
 
-    // add: x is the sum of two block outputs, as the qwen4exp ffn builds it, so backends can fuse the ADD
+
     test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool gate_prescaled = true, ggml_type type = GGML_TYPE_F32, bool merged = false,
             bool add = false)
         : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), gate_prescaled(gate_prescaled), type(type), merged(merged), add(add) {}

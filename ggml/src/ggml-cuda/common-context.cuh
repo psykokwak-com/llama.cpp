@@ -218,8 +218,7 @@ struct ggml_cuda_src1_cache {
     }
 };
 
-// q8_1 copies of F32 tensors that the kernel producing the tensor wrote, shared by all streams.
-// The buffers come from chunks that live as long as the context, so a copy stays valid on every stream until the graph ends.
+// the chunks live as long as the context, so a q8_1 copy stays valid on every stream until the graph ends
 struct ggml_cuda_q8_1_registry {
     struct entry {
         const void * data;
@@ -235,7 +234,7 @@ struct ggml_cuda_q8_1_registry {
     static constexpr size_t chunk_size = 4u << 20;
 
     bool                enabled = false;
-    const ggml_cgraph * cgraph  = nullptr; // the graph being evaluated and the node of the running producer
+    const ggml_cgraph * cgraph  = nullptr;
     int                 node    = -1;
     std::vector<entry>  entries;
     std::vector<void *> chunks;

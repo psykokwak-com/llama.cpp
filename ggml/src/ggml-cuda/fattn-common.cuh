@@ -898,7 +898,6 @@ void launch_fattn(
     const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : sparse_rows_ok ? KV_max.ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : sparse_rows_ok ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
-    // q4_0 K and V that read the same rows convert in one launch
     bool kv_rows_done = false;
     if (need_f16_K && need_f16_V && !V_is_K_view && K->type == GGML_TYPE_Q4_0 && V->type == GGML_TYPE_Q4_0 &&
             rows != nullptr && (kv_rows != nullptr || (K->ne[3] == 1 && V->ne[3] == 1)) &&

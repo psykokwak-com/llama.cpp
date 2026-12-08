@@ -100,7 +100,6 @@ struct alignas(128) top_k_radix_state {
 
 static constexpr int top_k_radix_max_blocks = 64;
 
-// the digit of the previous pass, every block of the row selects it from the histograms of all blocks of the row
 template<int BLOCK_SIZE, int RADIX_BITS>
 static __device__ __forceinline__ top_k_radix_state top_k_radix_select_block(
         const int * __restrict__ block_histograms, const top_k_radix_state state, int blocks_per_row, int shift, int row) {
@@ -128,19 +127,18 @@ static __device__ __forceinline__ top_k_radix_state top_k_radix_select_block(
         }
     }
 
-    // Inclusive reverse prefix sum within warp (sum of lanes [lane .. 31]).
-    int val = count;
+    int warp_suffix = count;
 #pragma unroll
     for (int offset = 1; offset < 32; offset <<= 1) {
-        const int other = __shfl_down_sync(0xffffffff, val, offset);
+        const int other = __shfl_down_sync(0xffffffff, warp_suffix, offset);
         if (lane + offset < 32) {
-            val += other;
+            warp_suffix += other;
         }
     }
     __shared__ int warp_totals[nwarps];
     __shared__ top_k_radix_state selected;
     if (lane == 0) {
-        warp_totals[warp] = val;
+        warp_totals[warp] = warp_suffix;
     }
     __syncthreads();
 
@@ -151,7 +149,7 @@ static __device__ __forceinline__ top_k_radix_state top_k_radix_select_block(
             hi += warp_totals[ow];
         }
     }
-    const int suffix_incl = val + hi;
+    const int suffix_incl = warp_suffix + hi;
     const int suffix_excl = suffix_incl - count;
 
     if (suffix_excl < state.rank && (suffix_incl >= state.rank || tid == 0)) {
@@ -162,7 +160,6 @@ static __device__ __forceinline__ top_k_radix_state top_k_radix_select_block(
     return selected;
 }
 
-// one radix pass: the select of the previous pass, then the histogram of this one
 template<int BLOCK_SIZE, int RADIX_BITS>
 static __global__ void top_k_radix_pass(
         const float * __restrict__ src,
@@ -222,14 +219,12 @@ static __global__ void top_k_iota_kernel(int * dst_ptr, int ncols, int64_t nrows
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-// Pack (ordered float key, ~col) into uint64_t so higher key wins, lowest col wins ties,
-// and 0ULL is strictly smaller than every valid entry (since ~uint32_t(col) >= 0x80000000u).
+// ties go to the lowest col, and 0ULL is below every valid entry since ~uint32_t(col) >= 0x80000000u
 static __device__ __forceinline__ uint64_t top_k_pack(float v, int col) {
     return ((uint64_t) top_k_float_to_ordered(v) << 32) | (uint32_t) (~col);
 }
 
-// Merge 32 candidate packed values across a warp into the warp's descending-sorted
-// top-32 register state (lane 0 = best, lane k-1 = k-th best).
+// my_val holds the warp's top 32 in descending order, lane 0 the best
 static __device__ __forceinline__ void warp_topk_merge(uint64_t & my_val, uint64_t cand, int k, int lane) {
     const uint64_t kth = __shfl_sync(0xffffffff, my_val, k - 1);
     const bool better  = cand > kth;
@@ -239,7 +234,7 @@ static __device__ __forceinline__ void warp_topk_merge(uint64_t & my_val, uint64
     if (!better) {
         cand = 0ULL;
     }
-    // Bitonic sort candidates ASCENDING (lane 0 = worst, lane 31 = best).
+    // ascending, opposite to my_val
 #pragma unroll
     for (int size = 2; size <= 32; size <<= 1) {
         const bool dir = ((lane & size) == 0);
@@ -255,7 +250,6 @@ static __device__ __forceinline__ void warp_topk_merge(uint64_t & my_val, uint64
     if (cand > my_val) {
         my_val = cand;
     }
-    // 5-step bitonic merge back into DESCENDING order (lane 0 = best).
 #pragma unroll
     for (int stride = 16; stride > 0; stride >>= 1) {
         const uint64_t other       = __shfl_xor_sync(0xffffffff, my_val, stride);
@@ -266,7 +260,6 @@ static __device__ __forceinline__ void warp_topk_merge(uint64_t & my_val, uint64
     }
 }
 
-// pairwise tree over the warps of a block, leaving the block's top k in warp 0
 template <int NWARPS>
 static __device__ __forceinline__ void warp_topk_reduce_block(uint64_t & my_val, int k, int lane, int warp) {
     __shared__ uint64_t s_val[NWARPS][32];
@@ -320,7 +313,6 @@ static __global__ void top_k_small_stage1(
 
     const float * GGML_CUDA_RESTRICT row_src = rows.src_row(row);
     ggml_cuda_pdl_sync();
-    // Align chunk boundaries to 4 floats for vectorized float4 loads.
     const int64_t cols_per_blk = (((int64_t) ncols + blocks_per_row - 1) / blocks_per_row + 3) & ~3LL;
     const int64_t col_begin    = (int64_t) row_block * cols_per_blk;
     const int64_t col_end      = min(col_begin + cols_per_blk, (int64_t) ncols);
@@ -328,8 +320,7 @@ static __global__ void top_k_small_stage1(
     const bool aligned4 = (((uintptr_t) row_src) & 15u) == 0;
     const int64_t vec_end = aligned4 ? (col_begin + ((col_end - col_begin) & ~3LL)) : col_begin;
 
-    // seeding the warp with the lane maxima puts its k-th best near the final threshold before the
-    // merge pass, so almost every merge is rejected by one vote instead of running a bitonic sort
+    // seeding with the lane maxima puts the k-th best near the final threshold, so almost every merge is rejected by one vote
     uint64_t lane_max = 0ULL;
     auto keep_max = [&](const uint64_t p) {
         lane_max = p > lane_max ? p : lane_max;
@@ -537,7 +528,6 @@ static void top_k_radix_cuda(
     // chunk the rows to bound the histogram memory to 64 MB
     const int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) blocks_per_row * NBINS * sizeof(int), nrows);
 
-    // ping-pong buffers: a pass reads the histograms and the state of the pass before it while it writes its own
     ggml_cuda_pool_alloc<top_k_radix_state> states_alloc(pool, 2 * chunk_nrows);
     ggml_cuda_pool_alloc<int> histograms_alloc(pool, 2 * (size_t) chunk_nrows * blocks_per_row * NBINS);
     top_k_radix_state * states[2] = { states_alloc.get(), states_alloc.get() + chunk_nrows };
@@ -556,7 +546,7 @@ static void top_k_radix_cuda(
                     ncols, block_cols, blocks_per_row, k, shift);
         }
 
-        // the last pass wrote the state of the pass before it, the gather selects the last digit itself
+        // each pass selects the digit of the pass before it, so the gather selects the last digit itself
         top_k_radix_gather<BLOCK_SIZE, RADIX_BITS>
             <<<row_grid, BLOCK_SIZE, 0, stream>>>(
                 src, dst, histograms[(pass - 1) & 1], states[pass & 1], ncols, block_cols, k, blocks_per_row);
@@ -652,7 +642,6 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    // Fast 2-kernel warp top-k for small k on large rows (e.g. vocab sampling top-20 on 248k logits).
     if (k <= 32 && ncols > GGML_CUDA_TOP_K_NCOLS_THRESHOLD_ARGSORT && nrows <= 16) {
         top_k_small_warp_cuda(pool, top_k_rows_strided{src0_d, dst_d, ncols, (int) k}, (int) ncols, nrows, (int) k, stream);
         return;

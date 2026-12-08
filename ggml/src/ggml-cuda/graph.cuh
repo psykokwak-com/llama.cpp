@@ -53,7 +53,6 @@ struct ggml_cuda_graph {
             CUDA_CHECK(cudaFree(prologue_dev));
         }
     }
-    // the first chunk starts with the gate and the input copies, the host writes them to the mapped ring before each launch
     bool     prologue          = false;
     void *   prologue_ring     = nullptr;
     void *   prologue_ring_dev = nullptr;
@@ -94,18 +93,16 @@ struct ggml_cuda_concurrent_event {
     // Used to restore grouping for fusion within streams
     std::vector<const ggml_tensor *> original_order;
 
-    // the last node of the branch of each node, a fusion must not reach past it
+    // a fusion starting at a node must not reach past its branch_last
     std::unordered_map<const ggml_tensor *, const ggml_tensor *> branch_last;
 
     const ggml_tensor * join_node;
 
-    // nodes that no kernel writes or reads, so their memory may overlap anything
     std::unordered_set<const ggml_tensor *> untouched;
 
-    // a chain split off inside a branch: its last node records an event that the branch waits for at the inner join
     std::unordered_map<const ggml_tensor *, std::pair<int, cudaEvent_t>> inner_record;
     std::unordered_map<const ggml_tensor *, std::vector<cudaEvent_t>>    inner_wait;
-    std::vector<std::pair<int, int>>                                     inner_pairs; // (waiting stream, recording stream)
+    std::vector<std::pair<int, int>>                                     inner_pairs;
 
     ggml_cuda_concurrent_event() = default;
 
@@ -158,7 +155,6 @@ struct ggml_cuda_concurrent_event {
         const int64_t       join_end   = has_join ? join_start + ggml_nbytes(join_t) : 0;
 
         for (const auto & [tensor, stream] : stream_mapping) {
-            // a view writes nothing
             if (is_view(tensor) || untouched.count(tensor)) {
                 continue;
             }

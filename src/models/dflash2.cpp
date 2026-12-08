@@ -147,8 +147,7 @@ static bool build_dflash2_selector(llm_graph_context & g, const llama_model & mo
     const int64_t block_size = std::min<int64_t>(tokens_per_block, hparams.dflash_block_size);
     const int64_t row_used   = top_k + top_k * top_k;
 
-    // a reduced draft vocabulary is ranked on its own logits and the winners mapped through d2t;
-    // d2t is ascending, so ties break toward the lower token id exactly as on the scattered logits
+    // d2t is ascending, so the reduced draft logits break ties toward the lower token id as the scattered ones do
     ggml_tensor * logits = logits_draft ? logits_draft : res->t_logits;
     ggml_tensor * ranked = ggml_top_k(ctx0, logits, top_k);
     ggml_tensor * gate   = g.build_lora_mm(model.dflash_selector_hidden, res->t_embd);
@@ -270,8 +269,7 @@ llama_model_dflash::graph_dflash2::graph_dflash2(const llm_graph_params & params
 
     build_logits(cur);
 
-    // the draft batches request no outputs and the selector already holds the logits it ranks,
-    // so the full-vocabulary logits would be computed only to be discarded
+    // draft batches request no outputs and the selector ranks its own logits, so skip the full-vocabulary ones
     if (build_dflash2_selector(*this, model, inp_tokens, t_logits_draft)) {
         res->t_logits = nullptr;
     }

@@ -155,20 +155,19 @@ static __device__ __forceinline__ void dequantize_q4_0_f16_store4(const block_q4
     *reinterpret_cast<uint2 *>(y + 16) = out_hi;
 }
 
-// rows of ne00 elements, block (x, y) converts part y of row rows[x] (row 0 for x == n_rows, nothing for negative entries)
 static __global__ void dequantize_block_q4_0_f16_rows(
         const void * __restrict__ vx, half * __restrict__ yy,
         const int64_t ne00, const int64_t ne01,
         const int32_t * __restrict__ rows, const int64_t n_rows) {
     const int64_t row = blockIdx.x < n_rows ? rows[blockIdx.x] : 0;
     if (row < 0 || row >= ne01) {
-        return; // padding
+        return;
     }
 
     const int64_t nb_row = ne00 / QK4_0;
     const int64_t ipart  = blockIdx.y;
 
-    // assume 32 threads: 8 Q4_0 blocks (256 elements) per part
+    // assume 32 threads
     const int64_t tid = threadIdx.x;
     const int64_t il  = tid / 8;
     const int64_t ir  = tid % 8;
@@ -183,7 +182,6 @@ static __global__ void dequantize_block_q4_0_f16_rows(
     dequantize_q4_0_f16_store4(x, y, il);
 }
 
-// Deduplicated row dequantization: one block handles all parts of rows[blockIdx.x], skipping duplicate rows via bitmap.
 static __global__ void dequantize_block_q4_0_f16_rows_dedup(
         const void * __restrict__ vx, half * __restrict__ yy,
         const int64_t ne00, const int64_t ne01,
@@ -441,7 +439,6 @@ static void dequantize_row_q4_0_cuda(const void * vx, dst_t * y, const int64_t k
     ggml_cuda_kernel_launch(dequantize_block_q4_0<dst_t>, {dim3(nb), dim3(32), 0, stream}, vx, y, nb32);
 }
 
-// Per-stream 64 KiB deduplication bitmap (covers up to 524,288 KV rows) for sparse Q4_0 row dequantization.
 static uint32_t * dequantize_q4_0_rows_seen_bitmap(const int device, cudaStream_t stream, const int64_t ne01) {
     constexpr int64_t MAX_ROWS = 524288;
     constexpr size_t  NBYTES   = (MAX_ROWS / 32) * sizeof(uint32_t);
@@ -474,7 +471,6 @@ static uint32_t * dequantize_q4_0_rows_seen_bitmap(const int device, cudaStream_
     return ptr;
 }
 
-// for ne01 contiguous rows of ne00 elements, converts only the rows in rows[0..n_rows) and row 0
 static void dequantize_block_q4_0_f16_rows_cuda(const void * vx, half * y, const int64_t ne00, const int64_t ne01,
         const int32_t * rows, const int64_t n_rows, cudaStream_t stream) {
     const int64_t nb_row     = ne00 / QK4_0;
@@ -503,8 +499,6 @@ static void dequantize_block_q4_0_f16_rows_cuda(const void * vx, half * y, const
     dequantize_block_q4_0_f16_rows<<<num_blocks, 32, 0, stream>>>(vx, y, ne00, ne01, rows, n_rows);
 }
 
-// the K and V rows of one deduplicated row list in one launch: the first half of a block converts the K row, the second the V row
-// a warp per entry of rows, entry n_live is row 0, a row is converted once unless the entries are unique
 template <bool unique>
 static __global__ void dequantize_q4_0_f16_rows_kv_warp(
         const void * __restrict__ vk, half * __restrict__ yk, const void * __restrict__ vv, half * __restrict__ yv,

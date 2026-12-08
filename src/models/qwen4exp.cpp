@@ -924,9 +924,9 @@ public:
     uint32_t n_kv  = 0;
     uint32_t n_group = 0; // see sel_group
 
-    ggml_tensor * sel_all     = nullptr; // the selection of every layer when the indexer picks all pools
-    ggml_tensor * idx_weights = nullptr; // constant [n_idx_h, n_tokens] indexer head weights shared across QSA layers
-    ggml_tensor * keep_mask   = nullptr; // constant [n_kv] 0.0f mask shared across QSA layers
+    ggml_tensor * sel_all     = nullptr;
+    ggml_tensor * idx_weights = nullptr;
+    ggml_tensor * keep_mask   = nullptr;
 };
 
 llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
@@ -1094,11 +1094,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
 
-    // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
-    // picking every pool keeps exactly the visible ones: a score is -inf only where the pool mask is,
-    // so the selection depends on the inputs alone and every layer shares it
+    // picking every pool keeps exactly the visible ones, since a score is -inf only where the pool mask is,
+    // so every layer shares one selection
     static const bool pick_all = [] {
         const char * env = getenv("LLAMA_QSA_PICK_ALL");
         return env == nullptr || atoi(env) != 0;
@@ -1185,7 +1184,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
     if (!inp_kpool->idx_weights) {
         inp_kpool->idx_weights = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_idx_h, n_tokens), 1.0f/sqrtf((float) idx_dim));
     }
-    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, inp_kpool->idx_weights, inp_kpool->pool_mask); // [n_pool, n_tokens]
+    ggml_tensor * score = ggml_lightning_indexer(ctx0, q, pooled, inp_kpool->idx_weights, inp_kpool->pool_mask);
     cb(score, "indexer_score", il);
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
@@ -1225,7 +1224,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
         if (!inp_kpool->keep_mask) {
             inp_kpool->keep_mask = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, type_mask, inp_kpool->n_kv), 0.0f);
         }
-        ggml_tensor * sel  = ggml_top_k_mask(ctx0, inp_kpool->keep_mask, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs); // [n_kv, n_tokens]
+        ggml_tensor * sel  = ggml_top_k_mask(ctx0, inp_kpool->keep_mask, top_k, score, inp_kpool->pool_idxs, inp_kpool->tail_idxs);
         res->add_fused_node({LLM_FUSED_OP_TOP_K_MASK, sel, il});
         cb(sel, "indexer_sel", il);
 
@@ -1347,8 +1346,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         cur = build_attn_mha(q, k, v, sel, sel_rows, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
     } else {
-        // flash attention converts a short quantized cache to f16 in full before it starts: cast it here instead, so the
-        // conversion runs beside the indexer rather than after it
+        // cast here so the f16 conversion that flash attention would do up front overlaps the indexer
         static const bool kv_f16 = [] {
             const char * env = getenv("LLAMA_QSA_KV_F16");
             return env == nullptr || atoi(env) != 0;
@@ -1696,8 +1694,8 @@ public:
                ggml_get_type_traits(ple->type)->to_float != nullptr;
     }
 
-    ggml_tensor * rows       = nullptr;   // I32 [ple_n_heads * n_tokens] (graph get_rows path)
-    ggml_tensor * emb_direct = nullptr;   // F32 [ple_head_dim * ple_n_heads, n_tokens] (direct host gather for decode)
+    ggml_tensor * rows       = nullptr;
+    ggml_tensor * emb_direct = nullptr;
 
     const llama_model & model;
 
@@ -1827,7 +1825,7 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
             out = scratch_emb.data();
         }
 
-        // the rows are scattered over a table far larger than the caches, so all of them are requested before the first is read
+        // the rows are scattered over a table far larger than the caches: prefetch all before reading any
         for (size_t k = 0; k < idx.size(); ++k) {
             const char * row = ple_base + idx[k] * row_bytes;
             for (int64_t b = 0; b < row_bytes; b += 64) {
@@ -1904,9 +1902,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
     // the attention cells see every ubatch regardless of the layer types
     auto ple_inp = std::make_unique<llm_graph_input_qwen4exp_ple>(model, mctx_hyb ? mctx_hyb->get_attn() : nullptr);
 
-    // For CPU-resident PLE weights, gather directly on the host thread into a CPU-backed input
-    // tensor so the GPU graph has zero CPU compute splits (no threadpool wake/barrier stall)
-    // and keeps identical backend assignments across reserve/prefill/decode (zero reallocs).
+    // gathering on the host keeps CPU compute splits out of the GPU graph and the backend assignments identical
+    // across reserve, prefill and decode
     if (llm_graph_input_qwen4exp_ple::can_direct_gather(model)) {
         ggml_tensor * emb = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.ple_head_dim * n_heads, n_tokens);
         ggml_set_input(emb);

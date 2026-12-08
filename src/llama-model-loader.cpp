@@ -2058,8 +2058,6 @@ bool llama_model_loader::load_all_data(
     if (size_done >= size_data) {
         // unmap offloaded tensors and metadata
         if (use_mmap) {
-            // Unmap and drop page cache for device-copied ranges so dead GPU weights cannot crowd out host/engram mmap tensors.
-            // LLAMA_MMAP_UNMAP_DEVICE=0 disables page-cache eviction and intra-file device range unmapping.
             const char * unmap_env = getenv("LLAMA_MMAP_UNMAP_DEVICE");
             const bool unmap_device = unmap_env == nullptr || atoi(unmap_env) != 0;
             size_t n_evicted = 0;

@@ -41,30 +41,28 @@ void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml
                                            ggml_cuda_gated_delta_net_fused_cache cache,
                                            ggml_cuda_gated_delta_net_prologue pro);
 
-// the conv, the q/k l2 norms and the gate/beta of a qwen linear-attention layer before its gated delta net,
-// and the gated rms norm after it, run by one kernel
 struct ggml_cuda_gdn_prep {
     ggml_tensor *       gdn     = nullptr;
-    const ggml_tensor * cols    = nullptr; // the conv window then the new inputs, channels first
-    const ggml_tensor * win     = nullptr; // when cols is a concat the kernel runs: its conv window
-    const ggml_tensor * x       = nullptr; // and its new inputs
-    const ggml_tensor * tail    = nullptr; // the cpy of the last rows of cols into the conv state
+    const ggml_tensor * cols    = nullptr;
+    const ggml_tensor * win     = nullptr;
+    const ggml_tensor * x       = nullptr;
+    const ggml_tensor * tail    = nullptr;
     const ggml_tensor * conv_w  = nullptr;
     const ggml_tensor * rms_q   = nullptr;
     const ggml_tensor * scale_q = nullptr;
     const ggml_tensor * rms_k   = nullptr;
     const ggml_tensor * scale_k = nullptr;
-    const ggml_tensor * beta    = nullptr; // before the sigmoid
-    const ggml_tensor * alpha   = nullptr; // before the bias and the softplus
+    const ggml_tensor * beta    = nullptr;
+    const ggml_tensor * alpha   = nullptr;
     const ggml_tensor * dt      = nullptr;
     const ggml_tensor * a       = nullptr;
     const ggml_tensor * rms_o   = nullptr;
     const ggml_tensor * norm_w  = nullptr;
-    const ggml_tensor * z       = nullptr; // before the sigmoid
+    const ggml_tensor * z       = nullptr;
     ggml_tensor *       out     = nullptr;
-    bool                preload_state = false; // true when no earlier graph node writes gdn->src[5]
-    void *              q8      = nullptr; // the q8_1 copy of out as rows of H*S values in the few-row MMQ layout
-    int                 q8_ds   = 0;       // its mmq_q8_1_ds_layout
+    bool                preload_state = false;
+    void *              q8      = nullptr; // q8_1 copy of out: rows of H*S values in the few-row MMQ layout
+    int                 q8_ds   = 0;       // mmq_q8_1_ds_layout
 };
 
 bool ggml_cuda_gdn_prep_supported(int device, const ggml_cuda_gdn_prep & m);

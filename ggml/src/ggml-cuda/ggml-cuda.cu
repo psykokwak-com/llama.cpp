@@ -1027,8 +1027,8 @@ static bool ggml_cuda_h2d_staging_enabled() {
     return enabled;
 }
 
-// A kernel reading mapped pinned memory keeps the upload on the compute engine: on WDDM/WSL2 a kernel
-// waiting on a copy-engine transfer starts ~50us after the copy ends, versus ~2us after another kernel.
+// a kernel reading mapped pinned memory keeps the upload on the compute engine: on WDDM a kernel
+// waiting on a copy-engine transfer starts far later than one waiting on another kernel
 static bool ggml_cuda_h2d_kernel_enabled() {
     static const bool enabled = !ggml_cuda_env_flag("GGML_CUDA_DISABLE_H2D_KERNEL");
     return enabled;
@@ -1084,7 +1084,7 @@ static __global__ void ggml_cuda_gate_wait(volatile unsigned * gate, const unsig
     }
 }
 
-// a captured graph starts with the gate and the input copies, so the GPU front end sets up the graph while the gate waits
+// the graph starts with the gate and the input copies, so the GPU sets the graph up while the gate waits
 static bool ggml_cuda_graph_prologue_enabled() {
     static const bool enabled = ggml_cuda_env_int("GGML_CUDA_GRAPH_PROLOGUE", 1) != 0;
     return enabled;
@@ -1092,7 +1092,6 @@ static bool ggml_cuda_graph_prologue_enabled() {
 
 static constexpr int GGML_CUDA_PROLOGUE_RING = 8;
 
-// written by the host before each launch of the graph, the launches take the entries in turn
 struct ggml_cuda_prologue_entry {
     unsigned           expected;
     unsigned           n;
@@ -1183,7 +1182,7 @@ struct ggml_cuda_h2d_staging {
     uint32_t            max_pending    = 0;
     cudaStream_t        pending_stream = nullptr;
 
-    // [0] the last seq the host opened, [1] the last seq the GPU stopped waiting for
+    // [0] last seq the host opened, [1] last seq the GPU timed out on
     unsigned *                      gate          = nullptr;
     unsigned *                      gate_dev      = nullptr;
     unsigned                        gate_seq      = 0;
@@ -1191,7 +1190,6 @@ struct ggml_cuda_h2d_staging {
     bool                            gate_armed    = false;
     bool                            gate_checked  = false;
     bool                            gate_declined = false;
-    // armed, but the wait is not queued yet: the next graph with a prologue waits instead
     bool                            gate_deferred = false;
     cudaStream_t                    gate_stream   = nullptr;
     std::vector<ggml_cuda_gate_src> gate_srcs;
@@ -1210,7 +1208,6 @@ struct ggml_cuda_h2d_staging {
         flush();
     }
 
-    // hands the queued copies and the gate to the prologue of a graph launched next on the stream
     void fill(ggml_cuda_prologue_entry * e, cudaStream_t stream) {
         if ((n_pending > 0 && pending_stream != stream) || (gate_deferred && gate_stream != stream)) {
             barrier();
@@ -1223,7 +1220,6 @@ struct ggml_cuda_h2d_staging {
         gate_deferred = false;
     }
 
-    // the chunks whose queued copies are not launched yet, their events are recorded after the launch
     std::vector<int> unrecorded;
 
     void record_unrecorded(cudaStream_t stream) {
@@ -1330,7 +1326,6 @@ struct ggml_cuda_h2d_staging {
         }
     }
 
-    // false when the queued work did not wait for the refreshed inputs
     bool open() {
         if (gate_declined) {
             gate_declined = false;
@@ -1361,7 +1356,7 @@ struct ggml_cuda_h2d_staging {
         pending_stream = stream;
     }
 
-    // a copy too large to stage reads the pinned source when it runs, as a copy engine transfer would
+    // reads the pinned source when it runs, as a copy engine transfer would
     bool copy_mapped(void * dst_dev, const void * src_host, size_t size, int dev, cudaStream_t stream) {
         if (size > UINT32_MAX || !init(dev)) {
             return false;
@@ -1424,7 +1419,7 @@ static ggml_cuda_h2d_staging * ggml_cuda_get_h2d_staging(const ggml_backend_cuda
     return ptr.get();
 }
 
-// launches the batched mapped copies queued by set_tensor_async, before anything else is queued on the stream
+// must run before anything else is queued on the stream
 static void ggml_cuda_h2d_flush(const ggml_backend_cuda_context * ctx) {
     std::lock_guard<std::mutex> lock(ggml_cuda_h2d_staging_mutex);
     auto it = ggml_cuda_h2d_stagings.find(ctx);
@@ -2856,7 +2851,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
                 ggml_cuda_get_h2d_staging(cuda_ctx)->copy((char *) tensor->data + offset, data, size, cuda_ctx->device, s)) {
             return;
         }
-        // caller skipped stream sync assuming staged copy; sync here on rare fallback
+        // the caller skips its stream sync for sizes up to staged_async_host_input_max
         ggml_cuda_h2d_flush(cuda_ctx);
         CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, s));
         CUDA_CHECK(cudaStreamSynchronize(s));
@@ -2980,8 +2975,7 @@ static ggml_cuda_h2d_staging * ggml_cuda_find_h2d_staging(const ggml_backend_cud
     return it != ggml_cuda_h2d_stagings.end() ? it->second.get() : nullptr;
 }
 
-// the next graph compute queues a wait on the stream until ggml_backend_cuda_gate_open: the work queued after it can be
-// submitted before its inputs are final, the staged host inputs are copied again from their sources on open
+// the next graph compute waits until gate_open, so it can be submitted before its inputs are final: open copies the staged host inputs again
 static bool ggml_backend_cuda_gate_arm(ggml_backend_t backend) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     if (!ggml_cuda_h2d_staging_enabled() || !ggml_cuda_h2d_kernel_enabled() || cuda_ctx->curr_stream_no != 0) {
@@ -3189,7 +3183,7 @@ static int ggml_cuda_graph_chunk_size() {
     return chunk_size;
 }
 
-// graphs of at most this many tokens are captured whole: their chunk boundaries cost more than the overlap of capture and run gains
+// for small graphs the chunk boundaries cost more than the overlap of capture and run gains
 static int64_t ggml_cuda_graph_whole_max_tokens() {
     static const int64_t n = [] {
         const char * env = getenv("GGML_CUDA_GRAPH_WHOLE_MAX_TOKENS");
@@ -3241,7 +3235,6 @@ static bool ggml_cuda_graph_prologue_alloc(ggml_backend_cuda_context * cuda_ctx,
     return true;
 }
 
-// the entry of the next launch, once the launch that used it before has read it
 static ggml_cuda_prologue_entry * ggml_cuda_graph_prologue_next(ggml_cuda_graph * graph) {
     ggml_cuda_prologue_entry * e = (ggml_cuda_prologue_entry *) graph->prologue_ring + graph->prologue_launches % GGML_CUDA_PROLOGUE_RING;
     while (((volatile unsigned *) &e->consumed)[0] == 0) {
@@ -3660,7 +3653,6 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
                 int nodes_to_skip = 0;
                 if (!ggml_cuda_fusion_disabled()) {
-                    // in a branch, a fusion ends with the branch
                     int i_last = cgraph->n_nodes - 1;
                     if (is_concurrent_event_active) {
                         const auto it = concurrent_event->branch_last.find(node);
@@ -3802,8 +3794,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             CUDA_CHECK(cudaGraphLaunch(graph->instances[i], cuda_ctx->stream()));
             static const bool flush_all = !ggml_cuda_env_flag("GGML_CUDA_GRAPH_FLUSH_ENDS");
             if (flush_all || i == 0 || i + 1 == n_inst) {
-                // Flush the WDDM/driver command queue so chunk 0 starts executing while the host
-                // submits remaining chunks, and single-chunk async graphs dispatch immediately.
+                // cudaStreamQuery flushes the WDDM/driver command queue, so the chunk starts while the host submits the rest
                 const cudaError_t qerr = cudaStreamQuery(cuda_ctx->stream());
                 if (qerr != cudaSuccess && qerr != cudaErrorNotReady) {
                     CUDA_CHECK(qerr);
@@ -3963,10 +3954,6 @@ static void ggml_backend_cuda_event_wait(ggml_backend_t backend, ggml_backend_ev
     }
 }
 
-// GGML_CUDA_GRAPH_OPT=2: a node whose result feeds independent chains of nodes (the fork) runs the chains on their own streams up to the
-// first node that reads all of them (the join). The chains are the connected components of the nodes in between, a tensor that some node
-// writes in place (a cache, a state) connects all nodes that touch it, and a node that reads it depends on the nodes that wrote it. Everything
-// the region reads or writes stays allocated until the join.
 static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, ggml_backend_graph_optimize_params * params) {
     const int n           = cgraph->n_nodes;
     const int max_region  = 512;
@@ -4009,7 +3996,6 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             continue;
         }
 
-        // the readers of the fork (through views), then the first node after them that depends on all of them
         const int end = std::min(n, f + 1 + max_region);
         std::vector<char> of_fork(end - f, 0);
         std::vector<int>  reader(end - f, -1);
@@ -4061,8 +4047,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
                 join = i;
             }
         }
-        // a reader whose chain only writes caches that no later node reads never meets the others: the rest join
-        // without it, and the join waits for its stream too
+        // a chain that only writes caches no later node reads never meets the others: the rest join without it, and the join also waits for its stream
         if (join < 0 && sink_join) {
             uint64_t merged = 0;
             for (int i = f + 1; i < end; ++i) {
@@ -4084,8 +4069,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
         if (join < 0) {
             continue;
         }
-        // the fused gated delta net runs its prep nodes, so the branches join before them; its short branches (the state
-        // gathers, the beta/alpha matmul) still hide behind the long one
+        // the fused gated delta net runs its prep nodes, so the branches join before them, where even short branches hide behind the long one
         bool gdn_join = false;
         if (join < n && cgraph->nodes[join]->op == GGML_OP_GATED_DELTA_NET && !ggml_cuda_fusion_disabled()) {
             const int first = ggml_cuda_gdn_prep_first(cuda_ctx->device, cgraph, join);
@@ -4171,7 +4155,6 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             }
         }
 
-        // in a branch that holds several readers of the fork, the chains that meet only at its inner join get streams of their own
         struct inner_edge { int last; int wait; int stream; };
         std::vector<inner_edge> inner;
         std::vector<int> inner_bound(n_comp, -1);
@@ -4325,7 +4308,6 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             comp[r] = n_extra == 0 ? (comp[r] % n_streams) : std::min(comp[r], n_streams - 1);
         }
 
-        // a gather that the lightning indexer reads through is never written or read, so it needs no pinning
         std::unordered_set<const ggml_tensor *> skipped;
         for (int r = 0; r < nr; ++r) {
             if (ggml_cuda_lightning_gather_skips(cgraph, f + 1 + r)) {
@@ -4367,7 +4349,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             continue;
         }
 
-        // the branches one after the other, each in its original order, the inner chains before the branches that wait for them
+        // the inner chains go before the branches that wait for them
         std::vector<ggml_tensor *> order;
         std::vector<int>           order_comp;
         std::vector<int>           order_r;
@@ -4390,12 +4372,11 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             inner_last_node[e] = cgraph->nodes[f + 1 + inner[e].last];
             inner_wait_node[e] = cgraph->nodes[f + 1 + inner[e].wait];
         }
-        // a fusion in a branch must not reach past its inner join
-        std::vector<const ggml_tensor *> bound_node(n_comp, nullptr);
+        std::vector<const ggml_tensor *> last_before_inner_join(n_comp, nullptr);
         for (int r = 0; r < nr; ++r) {
             const int c = comp[r];
             if (c < n_comp && inner_bound[c] >= 0 && r < inner_bound[c]) {
-                bound_node[c] = cgraph->nodes[f + 1 + r];
+                last_before_inner_join[c] = cgraph->nodes[f + 1 + r];
             }
         }
 
@@ -4420,7 +4401,7 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             const int c = order_comp[r];
             cgraph->nodes[f + 1 + r] = node;
             event.stream_mapping[node] = c + 1;
-            event.branch_last[node]    = c < n_comp && inner_bound[c] >= 0 && order_r[r] < inner_bound[c] ? bound_node[c] : last[c];
+            event.branch_last[node]    = c < n_comp && inner_bound[c] >= 0 && order_r[r] < inner_bound[c] ? last_before_inner_join[c] : last[c];
             event.original_order.push_back(node);
 
             if (node != dep_node && !untouched(base_of(node))) {

@@ -800,8 +800,7 @@ struct llama_mmap::impl {
         }
 #ifdef __linux__
         if (fd >= 0) {
-            // munmap only drops PTEs; drop clean file pages from the page cache too so dead
-            // device-copied weights on the active LRU cannot crowd out host/engram mmap tensors.
+            // munmap leaves the file pages cached, where dead device-copied weights crowd out host mmap tensors
             posix_fadvise(fd, (off_t) first, full_file ? (off_t) 0 : (off_t) len, POSIX_FADV_DONTNEED);
         }
 #else

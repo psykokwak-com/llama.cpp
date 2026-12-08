@@ -12506,7 +12506,6 @@ static void ggml_compute_forward_internal_dflash2_conv(
     }
 }
 
-// one row per block position: the candidate ids, then the transition score of every (predecessor, candidate) pair
 static void ggml_compute_forward_internal_dflash2_lattice(
         const ggml_compute_params * params,
         ggml_tensor * dst) {

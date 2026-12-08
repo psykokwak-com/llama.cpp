@@ -167,7 +167,6 @@ struct llama_context {
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
 
-    // see llama_process_gated()
     int  process_gated(const llama_batch_ext & batch_inp, bool repos = false);
     int  process_commit(const llama_batch_ext * batch_inp);
     bool gate_pending() const { return gate_queued; }
@@ -479,7 +478,6 @@ private:
     ggml_backend_t backend_cpu = nullptr;
     std::vector<ggml_backend_ptr> backends;
 
-    // gated decode: the graph is queued behind a device gate before its token ids are final
     bool (*gate_arm_fn) (ggml_backend_t) = nullptr;
     bool (*gate_open_fn)(ggml_backend_t) = nullptr;
     ggml_backend_t           gate_backend  = nullptr;
@@ -491,7 +489,7 @@ private:
     bool                     gate_queued   = false;
     bool                     gate_repos    = false;
     int32_t                  gate_n_redo   = 0;
-    int32_t                  gate_n_warm   = 0; // consecutive decodes that reused the graph of the same ubatch size
+    int32_t                  gate_n_warm   = 0;
     uint32_t                 gate_n_tokens = 0;
     llama_memory_context_ptr gate_mctx;
     llama_ubatch             gate_ubatch   = {};
@@ -513,7 +511,6 @@ private:
     std::vector<ggml_backend_buffer_type_t> backend_buft;
     std::vector<size_t>                     backend_buf_exp_size; // expected buffer sizes
 
-    // Separate arenas give distinct batch shapes (outputs, embd-inject, small draft sizes) distinct CUDA graph cache keys.
     std::map<uint32_t, llm_graph_result_ptr> gf_res_prev;
     llm_graph_result_ptr gf_res_reserve;
 

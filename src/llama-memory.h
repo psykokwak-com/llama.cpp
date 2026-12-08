@@ -96,10 +96,10 @@ struct llama_memory_context_i {
     // get the status of the memory context - used for error handling and checking if any updates would be applied
     virtual llama_memory_status get_status() const = 0;
 
-    // overwrite the token ids stored for the tokens of an applied ubatch, return false if unsupported
+    // overwrite the stored token ids of an applied ubatch; false if unsupported
     virtual bool set_tokens(const llama_ubatch & ubatch) const { (void) ubatch; return false; }
 
-    // place the applied ubatch again, with new positions, in the cells it took, which must hold nothing else by now
+    // place the applied ubatch again at new positions in the cells it took, which must hold nothing else by now
     virtual bool reapply(const llama_ubatch & ubatch) { (void) ubatch; return false; }
 
     // free the cells the applied ubatch took that still hold only its sequence

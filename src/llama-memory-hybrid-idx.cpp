@@ -346,7 +346,6 @@ struct llama_memory_hybrid_idx::kpool_layout {
         // Where the pool scan stopped, so an append resumes instead of starting over.
         size_t j_next = 0;
 
-        // Incremental input cache tracking: lowest pool index touched since last set_input_kpool sync.
         mutable uint32_t dirty_from = 0;
         uint64_t         epoch      = 0;
     };
@@ -367,7 +366,7 @@ struct llama_memory_hybrid_idx::kpool_layout {
     };
 
     std::array<seq, LLAMA_MAX_SEQ> seqs;
-    std::vector<uint32_t>          rep_count; // per global cell, count of pools whose rep is that cell
+    std::vector<uint32_t>          rep_count;
     mutable input_cache            icache;
 
     uint32_t n_pool_real = 0;
@@ -938,7 +937,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
 
-    // a cell of this sequence, already written or written before any read, so padded pools read a finite K row
+    // written before any read, so padded pools read a finite K row
     int64_t dummy_cell = 0;
     {
         const llama_seq_id s = ubatch->seq_id[0][0];
@@ -987,7 +986,6 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         std::fill(npos, npos + 4*n_new_g, 0);
     }
 
-    // Fill only the newly completed/invalidated pools in O(n_new) instead of scanning all pools.
     GGML_ASSERT(st.new_pools.size() == n_new);
     for (uint32_t i_new = 0; i_new < n_new; ++i_new) {
         const llama_seq_id s  = st.new_pools[i_new].first;
@@ -1001,7 +999,6 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
         nrep[i_new] = gcell(sq, rep);
         if (npos != nullptr) {
-            // a pooled key is rotated to the M-RoPE position of its first member
             const uint32_t c = sq.cells[j].second;
             const auto &   e = mem->get_mem_idx()->get_cells(s).ext_get(c);
             npos[0*n_new_g + i_new] = sq.cells[j].first;
@@ -1011,8 +1008,8 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         }
     }
 
-    // Padded entries re-pool cells whose pooled slot is never read: only the reps of complete pools are read.
-    // Each entry takes its own cell, entries sharing one would write it from several threads in the scatter.
+    // padded entries take distinct cells that are no pool's rep: nothing reads their pooled slot, and a shared
+    // cell would be written from several threads in the scatter
     const int64_t n_cells = (int64_t) kv_size*n_stream_kv;
     if (n_new_g > n_new) {
         GGML_ASSERT((int64_t) lay.rep_count.size() == n_cells);
@@ -1142,7 +1139,6 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
     } else {
         ic.pool_cells_ptr = nullptr;
 
-        // pools are laid out per sequence
         std::vector<uint32_t>  seq_pool_start(LLAMA_MAX_SEQ, 0);
         std::vector<llama_pos> pool_end;
         pool_end.reserve(n_pool);
@@ -1176,13 +1172,12 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
 
         const uint32_t n_pool_real = (uint32_t) pool_end.size();
         for (uint32_t ip = n_pool_real; ip < n_pool; ++ip) {
-            pcell[ip] = (int32_t) dummy_cell; // pool_cells always addresses the K storage
+            pcell[ip] = (int32_t) dummy_cell;
             for (uint32_t k = 0; k < kpool; ++k) {
                 pidx[(size_t) ip*kpool + k] = sentinel;
             }
         }
 
-        // a pool is visible when it belongs to the token's sequence and ends at or before it
         auto fill_mask = [&](auto * data) {
             using T = std::remove_pointer_t<decltype(data)>;
             const T keep = llama_cast<T>(0.0f);
@@ -1201,7 +1196,6 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
                     (uint32_t) (std::upper_bound(pool_end.begin() + p0, pool_end.begin() + p1, p) - (pool_end.begin() + p0));
                 std::fill(row + p0, row + p0 + nv, keep);
 
-                // Finite visible pools occupy the first min(nv, n_top) ranked slots.
                 if (gm != nullptr) {
                     const uint32_t nvc = std::min(nv, n_top);
                     float * grow = gm + (size_t) i*n_sel;

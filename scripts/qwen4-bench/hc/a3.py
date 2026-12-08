@@ -17,7 +17,6 @@ for e in ev[1:]:
     if e[0]>ce:
         g=e[0]-ce
         if g>=MIN:
-            # runtime calls overlapping the gap
             i=bisect.bisect_left(Rs,ce-3e6); calls=collections.Counter()
             while i<len(R) and R[i][0]<e[0]:
                 r=R[i]

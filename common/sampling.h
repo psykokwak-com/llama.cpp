@@ -55,7 +55,7 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
-// get an optional stateless GPU pre-filter chain (greedy argmax or top-k) that avoids full-vocab D2H logit copies
+// get an optional stateless GPU pre-filter chain (greedy argmax or top-k)
 struct llama_sampler * common_sampler_get_backend_prefilter(const struct common_sampler * gsmpl);
 
 // the number of tokens common_sampler_sample took as the argmax of the logits row instead of running the chain (greedy chains)

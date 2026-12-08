@@ -2805,11 +2805,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         inject_backend = inject_src->ev_layer_inp_written ? backend_from_dev(inject_src->layer_inp_dev_dev) : nullptr;
         if (inject_backend) {
             if (strncmp(ggml_backend_name(inject_backend), "CUDA", 4) == 0) {
-                // on CUDA, wait on the device stream so embd-inject queues concurrently with the target batch
                 ggml_backend_event_wait(inject_backend, inject_src->ev_layer_inp_written.get());
             } else {
-                // wait on the host: a device-side wait would stall our queue for the whole target batch,
-                // which trips the Metal command buffer timeout on long prompts
+                // a device-side wait would stall our queue for the whole target batch, which trips the Metal
+                // command buffer timeout on long prompts
                 ggml_backend_event_synchronize(inject_src->ev_layer_inp_written.get());
             }
         } else {
@@ -3442,8 +3441,7 @@ llm_graph_result * llama_context::get_gf_res_reserve() const {
 llm_graph_result * llama_context::get_gf_res_prev(const llama_ubatch & ubatch) {
     const uint32_t has_out = n_outputs > 0 ? 1u : 0u;
     const uint32_t is_embd = (ubatch.embd || ubatch.embd_row) ? 1u : 0u;
-    // DFlash/DFlash2 alternate embd-inject (variable small n_tokens) with token-draft (n_outputs == 0).
-    // Give each recurring small shape its own arena so CUDA graph cache keys (nodes[0]) do not collide.
+    // each small embd-inject shape gets its own arena so CUDA graph cache keys (nodes[0]) do not collide
     const uint32_t nt_key  = (is_embd && ubatch.n_tokens <= 16) ? ubatch.n_tokens : 0u;
     const uint32_t key     = has_out | (is_embd << 1) | (nt_key << 2);
 
@@ -3676,8 +3674,6 @@ ggml_status llama_context::graph_compute(
     if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(s) > 1) {
         pause_fn(tp);
     }
-
-    // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(s));
 
     return status;
 }
@@ -5838,7 +5834,7 @@ int llama_context::process_gated(const llama_batch_ext & batch_inp, bool repos) 
     }
 
     (repos ? g_gate_stats_dft : g_gate_stats_tgt).calls++;
-    // a backend graph that is not warm yet (captured and replayed) is declined by the backend, which costs the drafts
+    // the backend declines a graph not yet captured and replayed, which would cost the drafts
     if (gate_n_warm < 1 || gate_n_tokens != batch_inp.tokens.size()) {
         (repos ? g_gate_stats_dft : g_gate_stats_tgt).cold++;
         return -100;

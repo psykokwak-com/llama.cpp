@@ -499,8 +499,7 @@ static __global__ void lightning_indexer_kernel_tile(
     }
 }
 
-// eight lanes score one key against every head and token, each lane holding the four-element partials of
-// one butterfly position l, so the xor butterfly over the eight lanes sums them in the order of the thread kernel
+// each lane holds the partials of one butterfly position, so the xor butterfly over the eight lanes sums in the thread kernel's order
 template <int WARPS_PER_BLOCK, int K_VECS_PER_BLOCK, int64_t N_EMBD, int64_t N_HEAD, ggml_type TYPE_K>
 __launch_bounds__(WARPS_PER_BLOCK*WARP_SIZE, 2)
 static __global__ void lightning_indexer_kernel_lanes(

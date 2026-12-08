@@ -31,7 +31,7 @@ int32_t common_speculative_n_max(const common_params_speculative * spec);
 // return the max number of draft tokens from the initialized implementations
 int32_t common_speculative_n_max(const common_speculative * spec);
 
-// return true if any initialized drafter reads dp.prompt during draft()
+// return true if a drafter reads dp.prompt in draft()
 bool common_speculative_needs_prompt(const common_speculative * spec);
 
 // validate and resolve the unconditional synthetic acceptance rates
@@ -97,12 +97,11 @@ bool common_speculative_process(common_speculative * spec, const common_batch & 
 // generate drafts for the sequences specified with `common_speculative_get_draft_params`
 void common_speculative_draft(common_speculative * spec);
 
-// queue the next draft of seq_id on the device before its first token and position are known, at pos, the lowest
-// position it can start at; the next common_speculative_draft() commits it; returns false when the drafter cannot
+// queue seq_id's next draft from pos, its lowest possible start, before its first token is known;
+// the next common_speculative_draft() commits it; false when the drafter cannot
 bool common_speculative_draft_early(common_speculative * spec, llama_seq_id seq_id, llama_pos pos);
 
-// run cb in the next common_speculative_draft() right after the drafter's graph is queued, before waiting for it
-// drafters that do not support it never call it
+// run cb in the next common_speculative_draft() right after the drafter's graph is queued, if the drafter supports it
 void common_speculative_set_on_launched(std::function<void()> cb);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
@@ -152,5 +151,5 @@ enum common_spec_prof_phase {
     COMMON_SPEC_PROF_COUNT,
 };
 
-// LLAMA_SPEC_PROF=1: attributes the time since the previous mark to `phase`, logs per-cycle averages every 256 cycles
+// LLAMA_SPEC_PROF=1: attributes the time since the previous mark to `phase`
 void common_spec_prof_mark(enum common_spec_prof_phase phase);

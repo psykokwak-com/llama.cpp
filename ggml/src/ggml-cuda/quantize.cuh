@@ -31,17 +31,16 @@ void quantize_mmq_q8_1_cuda(
 // The column groups of a unit are adjacent, columns beyond ne1 are zero.
 static constexpr int MMQ_FEW_NCOLS     = 8; // src1 columns per column group
 static constexpr int MMQ_FEW_Q8_1_INT4 = 4*WARP_SIZE + 4*4; // int4 per 256 values and column group
-static constexpr int MMQ_FEW_WMMA_NCOLS     = 16; // see quantize_mmq_few_wmma_q8_1_cuda
+static constexpr int MMQ_FEW_WMMA_NCOLS     = 16;
 static constexpr int MMQ_FEW_WMMA_Q8_1_INT4 = 8*16*2 + 8*2*2;
 
 // HIP char4 can contain unsigned plain char. Q8_1 codes must be signed.
 struct alignas(4) mmq_i8x4 { int8_t x, y, z, w; };
 static_assert(sizeof(mmq_i8x4) == 4);
 
-// Stores the 4 values xi of a thread, values [iu, iu + 4) of column g in a unit of 256 values, in the column group yg of the unit, see quantize.cuh for the layouts.
 template <mmq_q8_1_ds_layout ds_layout, bool wmma>
 static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, int4 * yg, const int iu, const int g) {
-    // the 32 values of a sub-block are held by 8 threads
+    // 8 threads hold the 32 values of a sub-block
     float amax = fmaxf(fmaxf(fabsf(xi.x), fabsf(xi.y)), fmaxf(fabsf(xi.z), fabsf(xi.w)));
     amax = warp_reduce_max<8>(amax);
 
@@ -58,13 +57,13 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
         sum = d*warp_reduce_sum<8, true>(q.x + q.y + q.z + q.w);
     }
 
-    const int s = iu / QK8_1; // sub-block
-    const int k = iu % QK8_1; // first value in sub-block
+    const int sub_block = iu / QK8_1;
+    const int k_in_sub  = iu % QK8_1;
 
     if constexpr (wmma) {
-        ggml_cuda_memcpy_1<4>((int *) yg + (s*MMQ_FEW_WMMA_NCOLS + g)*8 + k/4, &q);
-        if (k == 0) {
-            int * ds = (int *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2) + (s*2 + g % 2)*8 + g/2;
+        ggml_cuda_memcpy_1<4>((int *) yg + (sub_block*MMQ_FEW_WMMA_NCOLS + g)*8 + k_in_sub/4, &q);
+        if (k_in_sub == 0) {
+            int * ds = (int *) (yg + 8*MMQ_FEW_WMMA_NCOLS*2) + (sub_block*2 + g % 2)*8 + g/2;
             if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
                 *(float *) ds = d;
             } else {
@@ -74,13 +73,13 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
         return;
     }
 
-    ggml_cuda_memcpy_1<4>((int *) (yg + (s/2)*WARP_SIZE + 4*g + (k % 16)/4) + 2*(s % 2) + k/16, &q);
-    if (k == 0) {
-        int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + s/2;
+    ggml_cuda_memcpy_1<4>((int *) (yg + (sub_block/2)*WARP_SIZE + 4*g + (k_in_sub % 16)/4) + 2*(sub_block % 2) + k_in_sub/16, &q);
+    if (k_in_sub == 0) {
+        int4 * ds = yg + 4*WARP_SIZE + 4*(g/2) + sub_block/2;
         if constexpr (ds_layout == MMQ_Q8_1_DS_LAYOUT_D4) {
-            ((float *) ds)[2*(s % 2) + g % 2] = d;
+            ((float *) ds)[2*(sub_block % 2) + g % 2] = d;
         } else {
-            ((half2 *) ds)[2*(s % 2) + g % 2] = make_half2(d, sum);
+            ((half2 *) ds)[2*(sub_block % 2) + g % 2] = make_half2(d, sum);
         }
     }
 }
@@ -114,7 +113,6 @@ void quantize_mmq_few_f16_cuda(
         const void * x, ggml_type type_src1, void * vy, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,
         int64_t ne1, int64_t ne2, int64_t ne3, cudaStream_t stream);
 
-// The src1 cache layouts of the q8_1 copies that producers write, see ggml_cuda_src1_cache_get.
 enum ggml_cuda_q8_1_layout {
     GGML_CUDA_Q8_1_MMVQ        = 0,  // block_q8_1 rows of GGML_PAD(ne10, MATRIX_ROW_PADDING) values, as quantize_row_q8_1_cuda writes them
     GGML_CUDA_Q8_1_MMQ_FEW_D4  = 16, // few-row MMQ, MMQ_Q8_1_DS_LAYOUT_D4
@@ -125,14 +123,12 @@ static constexpr unsigned ggml_cuda_q8_1_layout_bit(const int layout) {
     return layout == GGML_CUDA_Q8_1_MMVQ ? 1u : layout == GGML_CUDA_Q8_1_MMQ_FEW_D4 ? 2u : layout == GGML_CUDA_Q8_1_MMQ_FEW_DS4 ? 4u : 0u;
 }
 
-// The q8_1 copy of t that the kernel producing t writes for a MUL_MAT among the nodes of cgraph from i0 on that reads t.
-// layouts: the ggml_cuda_q8_1_layout_bit of the layouts the producer can write.
-// view_ne0: if > 0, the MUL_MAT may also read t through a contiguous view with rows of view_ne0 values.
-// nullptr if there is none, else the buffer, registered for the src1 cache of all streams, and *layout.
+// view_ne0 > 0: the MUL_MAT may also read t through a contiguous view with rows of view_ne0 values
+// nullptr if no MUL_MAT from i0 on reads t, else a buffer registered for the src1 cache of all streams, and *layout
 void * ggml_cuda_q8_1_prefill(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i0, const ggml_tensor * t, unsigned layouts, int * layout,
     int64_t view_ne0 = 0);
 
-// Lane iqs of a warp holds value iqs of the q8_1 block y, stored as quantize_q8_1 stores it.
+// lane iqs holds value iqs of y, stored as quantize_q8_1 stores it
 static __device__ __forceinline__ void quantize_q8_1_store(const float xi, block_q8_1 * y, const int iqs) {
     float amax = fabsf(xi);
     amax = warp_reduce_max<QK8_1>(amax);

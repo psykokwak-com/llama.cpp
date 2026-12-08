@@ -1233,7 +1233,6 @@ template<int DKQ, int ncols> struct mma_tile_sizes {
 };
 #endif // defined(TURING_MMA_AVAILABLE)
 
-// A sparse K/V range without a listed key: the partial result of a fully masked tile, without loading Q or K/V.
 template<int DV, int ncols1, int ncols2, int nwarps, bool needs_fixup, bool is_fixup>
 static __device__ __forceinline__ void flash_attn_ext_f16_empty_tile(
         float2 * const __restrict__ dstk,
@@ -1270,7 +1269,6 @@ static __device__ __forceinline__ void flash_attn_ext_f16_empty_tile(
     }
 }
 
-// Q columns of a tile with a granularity of stride_k half2 in DKQ. The loads of a batch of columns are all issued before their stores.
 template<int DKQ, int ncols1, int ncols2, int nwarps, int stride_k, int stride_tile_Q>
 static __device__ __forceinline__ void flash_attn_ext_f16_load_Q(
         const float2 * const __restrict__ Q_f2,
