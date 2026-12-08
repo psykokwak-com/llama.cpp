@@ -437,6 +437,7 @@ static constexpr int HC_MIX_N_EMBD     = 2048;
 static constexpr int HC_MIX_N_LO       = 256;
 static constexpr int HC_MIX_UP_E       = 8;
 static constexpr int HC_MIX_DOWN_ROWS  = 8;
+static constexpr int HC_MIX_LO_COPIES  = 16;
 static constexpr int HC_MIX_MAX_TOKENS = 8;
 
 // exact int8 -> f32 without I2F: byte b+128 in the mantissa of 2^23, minus 2^23+128
@@ -585,7 +586,11 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix
             val = val*scale + bias;
             lo_inject[row + t*sl1] = val;
             if (row < n_lo) {
-                lo_act[row + t*n_lo] = ggml_cuda_op_silu_single(val);
+                const float act = ggml_cuda_op_silu_single(val);
+#pragma unroll
+                for (int c = 0; c < HC_MIX_LO_COPIES; ++c) {
+                    lo_act[c*nt*n_lo + row + t*n_lo] = act;
+                }
             }
         }
     }
@@ -653,7 +658,7 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix
     for (int j = 0; j < nlv; ++j) {
         const int idx = threadIdx.x + j*nthr;
         if (idx < nl4) {
-            lv[j] = ((const float4 *) lo_act)[idx];
+            lv[j] = ((const float4 *) (lo_act + (blockIdx.x % HC_MIX_LO_COPIES)*nl4*4))[idx];
         }
     }
     float xr[DSV4_HC];
@@ -784,7 +789,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor
     const int64_t sd1 = pre->nb[1] / sizeof(float);
 
     ggml_cuda_pool_alloc<float> rstd(ctx.pool(), DSV4_HC*nt);
-    ggml_cuda_pool_alloc<float> lo(ctx.pool(), n_lo*nt);
+    ggml_cuda_pool_alloc<float> lo(ctx.pool(), HC_MIX_LO_COPIES*n_lo*nt);
 
 #define HC_MIX_CASE(n) \
     case n: hc_mix_launch<n>(ctx, (const float *) x->data, (const float *) w_norm->data, (const char *) w_down->data, (const char *) w_up->data, \
