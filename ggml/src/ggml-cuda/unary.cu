@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "unary.cuh"
+#include "quantize.cuh"
 #include "convert.cuh"
 
 static __device__ __forceinline__ float op_abs(float x) {
@@ -341,6 +342,24 @@ static __global__ void unary_gated_op_kernel(const T * x, const T * g, T * dst, 
     dst[i] = ggml_cuda_cast<T>(op(ggml_cuda_cast<float>(x[j0])) * ggml_cuda_cast<float>(g[j1]));
 }
 
+template <float (*op)(float)>
+static __global__ void unary_gated_op_q8_1_kernel(const float * x, const float * g, float * dst, block_q8_1 * y, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1) {
+    ggml_cuda_pdl_lc();
+    const int64_t i = int64_t(blockDim.x)*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    const int64_t j0 = (i / n) * o0 + (i % n);
+    const int64_t j1 = o0 == o1 ? j0 : (i / n) * o1 + (i % n);
+
+    ggml_cuda_pdl_sync();
+    const float v = op(x[j0]) * g[j1];
+    dst[i] = v;
+    quantize_q8_1_store(v, y + i/QK8_1, i % QK8_1);
+}
+
 template <float (*op)(float), typename T>
 static void unary_gated_cuda(const T * x, const T * g, T * dst, const int64_t k, const int64_t n, const int64_t o0, const int64_t o1, cudaStream_t stream) {
     const int64_t num_blocks = (k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE;
@@ -407,7 +426,20 @@ void ggml_cuda_op_unary_gated(ggml_backend_cuda_context & ctx, ggml_tensor * dst
             src1_p += swapped ? 0 : nc;
         }
 
-        unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, ggml_nelements(dst), nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
+        const int64_t k = ggml_nelements(dst);
+        int layout = -1;
+        block_q8_1 * q8 = ctx.q8_1_registry.cgraph && nc % MATRIX_ROW_PADDING == 0 ? (block_q8_1 *) ggml_cuda_q8_1_prefill(ctx,
+            ctx.q8_1_registry.cgraph, ctx.q8_1_registry.node + 1, dst, ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMVQ), &layout) : nullptr;
+        if (q8) {
+            static_assert(CUDA_GLU_BLOCK_SIZE % QK8_1 == 0, "whole warps per block");
+            const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(
+                (dim3)((k + CUDA_GLU_BLOCK_SIZE - 1) / CUDA_GLU_BLOCK_SIZE), CUDA_GLU_BLOCK_SIZE, 0, stream);
+            ggml_cuda_kernel_launch(unary_gated_op_q8_1_kernel<op>, launch_params, (const float *) src0_p, (const float *) src1_p, (float *) dst_d, q8,
+                k, nc, src0_o / sizeof(float), src1_o / sizeof(float));
+            return;
+        }
+
+        unary_gated_cuda<op>(src0_p, src1_p, (float *)dst_d, k, nc, src0_o / sizeof(float), src1_o / sizeof(float), stream);
     }
 }
 
