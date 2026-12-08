@@ -19,6 +19,7 @@ struct topk_moe_config {
     int   n_groups;
     int   n_group_used;
     float norm_bias;
+    bool  late_trigger;
 };
 
 // Warp-local softmax used for both the pre-top-k logits and the post-top-k delayed path.
@@ -228,7 +229,9 @@ static __device__ __forceinline__ void topk_moe_select(float (&wt)[experts_per_t
     static_assert(experts_per_thread <= 32, "removed holds one bit per slot");
     uint32_t removed = 0;
 
-    ggml_cuda_pdl_lc();
+    if (!config.late_trigger) {
+        ggml_cuda_pdl_lc();
+    }
     // the slot of output_weights is the unrolled kb, so that the arrays stay in registers
 #pragma unroll
     for (int kb = 0; kb < experts_per_thread; kb++) {
@@ -401,6 +404,7 @@ __global__ void topk_moe_cuda(const float *         logits,
 
 // The router MUL_MAT computes each logit as mul_mat_vec_f does with 256 threads, so the logits match the unfused path bit for bit.
 // Blocks 0 .. ncols_dst*niter-1 also quantize src1 to q8_1 as quantize_q8_1 does. The last block to finish runs the top-k.
+// It launches its dependents only on exit: an early expert MUL_MAT_ID fills every SM and stalls a concurrent shared expert branch.
 template <int ncols_dst, int n_experts>
 __launch_bounds__(MOE_ROUTER_BLOCK_SIZE, 1)
 __global__ void moe_router_topk_f32(const float *         x_ptr,
@@ -487,8 +491,6 @@ __global__ void moe_router_topk_f32(const float *         x_ptr,
             yb->ds = make_half2(d, d * sum);
         }
     }
-
-    ggml_cuda_pdl_lc();
 
     __shared__ float buf_iw[ncols_dst*nwarps];
 #pragma unroll
@@ -673,6 +675,7 @@ void ggml_cuda_op_topk_moe(ggml_backend_cuda_context &     ctx,
     config.n_groups          = args.n_groups;
     config.n_group_used      = args.n_group_used;
     config.norm_bias         = norm_bias;
+    config.late_trigger      = false;
 
     if (bias) {
         launch_topk_moe_cuda<true>(ctx, logits_d, weights_d, ids_d, bias_d, n_rows, n_experts, n_expert_used, clamp_val,
@@ -837,6 +840,7 @@ void ggml_cuda_op_moe_router_topk(ggml_backend_cuda_context &     ctx,
     config.n_groups          = 0;
     config.n_group_used      = 0;
     config.norm_bias         = norm_bias;
+    config.late_trigger      = true;
 
     const float scale_val = scale ? ggml_get_op_params_f32(scale, 0) : 1.0f;
 
