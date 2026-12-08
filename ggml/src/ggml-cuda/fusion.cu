@@ -12,6 +12,7 @@
 #include "gate-mul.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
+#include "internal-ops.cuh"
 #include "mm.cuh"
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
@@ -2784,12 +2785,87 @@ static void ggml_cuda_launch_deferred_reduction(ggml_backend_cuda_context * cuda
     }
 }
 
+static int ggml_cuda_try_fuse_dflash2_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (i + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * conv = cgraph->nodes[i];
+    ggml_tensor * add  = cgraph->nodes[i + 1];
+    ggml_tensor * rms  = cgraph->nodes[i + 2];
+    ggml_tensor * mul  = cgraph->nodes[i + 3];
+
+    if (!ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_supported(conv, add, rms, mul)) {
+        return 0;
+    }
+
+    static constexpr ggml_op ops[] = { GGML_OP_CUSTOM, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL };
+    const int out1    = i + 3;
+    const int outs2[] = { i + 1, i + 3 };
+    bool write_add    = false;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops, &out1, 1)) {
+        if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops, outs2, 2)) {
+            return 0;
+        }
+        write_add = true;
+    }
+
+    const ggml_tensor * hidden  = conv->src[0];
+    const ggml_tensor * dynamic = conv->src[1];
+    const ggml_tensor * base    = conv->src[2];
+    const ggml_tensor * res     = add->src[0] == conv ? add->src[1] : add->src[0];
+    const ggml_tensor * w_norm  = mul->src[0] == rms  ? mul->src[1] : mul->src[0];
+
+    const bool small_t = hidden->ne[1] <= 8;
+    bool alias_inputs = false;
+    auto out_ok = [&](const ggml_tensor * dst) {
+        if (ggml_cuda_tensors_overlap(dst, base) || ggml_cuda_tensors_overlap(dst, w_norm)) {
+            return false;
+        }
+        const bool bad_alias = ggml_cuda_tensors_overlap(dst, hidden) || ggml_cuda_tensors_overlap(dst, dynamic) ||
+            (ggml_cuda_tensors_overlap(dst, res) && dst->data != res->data);
+        if (bad_alias) {
+            if (!small_t) {
+                return false;
+            }
+            alias_inputs = true;
+        }
+        return true;
+    };
+    if (!out_ok(mul)) {
+        return 0;
+    }
+    if (write_add && (!out_ok(add) || ggml_cuda_tensors_overlap(add, mul))) {
+        return 0;
+    }
+
+    bool preload_prev = false;
+    if (!ggml_cuda_in_concurrent_region(cuda_ctx, conv) && i > 0) {
+        int prev_idx = i - 1;
+        while (prev_idx >= 0 && ggml_cuda_is_view_or_noop(cgraph->nodes[prev_idx])) {
+            --prev_idx;
+        }
+        if (prev_idx >= 0) {
+            const ggml_tensor * prev = cgraph->nodes[prev_idx];
+            preload_prev = prev->op == GGML_OP_MUL_MAT &&
+                !ggml_cuda_tensors_overlap(prev, dynamic) &&
+                !ggml_cuda_tensors_overlap(prev, res);
+        }
+    }
+
+    ggml_cuda_internal_dflash2_conv_add_rms_norm_mul(*cuda_ctx, conv, add, res, rms, mul, w_norm, write_add, preload_prev, alias_inputs);
+    return 3;
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (cuda_ctx->deferred_reduction.join == cgraph->nodes[i]) {
         ggml_cuda_launch_deferred_reduction(cuda_ctx, cgraph, i);
         if (cuda_ctx->is_hoisted(cgraph->nodes[i])) {
             return 0;
         }
+    }
+
+    if (int n = ggml_cuda_try_fuse_dflash2_conv(cuda_ctx, cgraph, i)) {
+        return n;
     }
 
     if (int n = ggml_cuda_try_fuse_argmax_rows(cuda_ctx, cgraph, i)) {

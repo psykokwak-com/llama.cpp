@@ -1,3 +1,5 @@
+#pragma once
+
 #include "common-context.cuh"
 
 #include <atomic>
@@ -10,7 +12,7 @@
 bool ggml_cuda_internal_op_supported(const ggml_tensor * op);
 
 // false if the node is not an internal op of this backend
-bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cgraph * cgraph = nullptr, int node_idx = -1);
 
 // internal ops that run on side streams next to the nodes after them, per backend context
 struct ggml_cuda_internal_async {
@@ -48,3 +50,22 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+
+// Fused DFlash2 conv (side=0/1, K=2, vec4) + residual ADD + RMS_NORM + MUL(weight)
+bool ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_supported(
+        const ggml_tensor * conv,
+        const ggml_tensor * add,
+        const ggml_tensor * rms,
+        const ggml_tensor * mul);
+
+void ggml_cuda_internal_dflash2_conv_add_rms_norm_mul(
+        ggml_backend_cuda_context & ctx,
+        const ggml_tensor * conv,
+        ggml_tensor       * add,
+        const ggml_tensor * res,
+        const ggml_tensor * rms,
+        ggml_tensor       * mul,
+        const ggml_tensor * w_norm,
+        bool                write_add,
+        bool                preload_prev,
+        bool                alias_inputs);

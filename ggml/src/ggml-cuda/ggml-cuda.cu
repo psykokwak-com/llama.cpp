@@ -3730,7 +3730,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 #endif  // NDEBUG
 
                 cuda_ctx->src1_cache().enabled = src1_cache_on;
-                bool ok = ggml_cuda_compute_forward(*cuda_ctx, node);
+                bool ok = (node->op == GGML_OP_CUSTOM && ggml_cuda_op_internal(*cuda_ctx, node, cgraph, i))
+                    || ggml_cuda_compute_forward(*cuda_ctx, node);
                 record_inner(i, i);
                 cuda_ctx->src1_cache().enabled = false;
                 cuda_ctx->src1_cache_invalidate_if_written(node);
