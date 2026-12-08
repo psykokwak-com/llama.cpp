@@ -2698,7 +2698,80 @@ static int ggml_cuda_try_fuse_set_rows_multi(ggml_backend_cuda_context * cuda_ct
     return last - i;
 }
 
+// The routed MoE output of a concurrent region only feeds the ADD that joins the region, so the weighted reduction
+// waits for the join and adds the other branch there; the sum is the same as the reduction followed by the ADD.
+static bool ggml_cuda_defer_moe_weighted_reduction(ggml_backend_cuda_context * cuda_ctx, const ggml_tensor * first,
+        const ggml_cuda_moe_weighted_reduction_match & match) {
+    static const bool disabled = [] { const char * env = getenv("GGML_CUDA_DISABLE_MOE_REDUCTION_JOIN_FUSION"); return env != nullptr && atoi(env) != 0; }();
+    if (disabled || cuda_ctx->deferred_reduction.dst != nullptr || match.dst->type != GGML_TYPE_F32 || (match.dst->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return false;
+    }
+    for (const auto & [fork, event] : cuda_ctx->stream_context().concurrent_events) {
+        if (event.stream_mapping.find(first) == event.stream_mapping.end()) {
+            continue;
+        }
+        const ggml_tensor * join = event.join_node;
+        if (join == nullptr || join->op != GGML_OP_ADD || join->type != GGML_TYPE_F32 || !ggml_is_contiguous(join) ||
+                !ggml_are_same_shape(join, match.dst)) {
+            return false;
+        }
+        const ggml_tensor * other = join->src[0] == match.dst ? join->src[1] : join->src[1] == match.dst ? join->src[0] : nullptr;
+        if (other == nullptr || other == match.dst || other->type != GGML_TYPE_F32 || !ggml_is_contiguous(other) ||
+                !ggml_are_same_shape(other, match.dst)) {
+            return false;
+        }
+        for (const auto & [node, stream] : event.stream_mapping) {
+            if (node->view_src == match.dst) {
+                return false;
+            }
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                if (node->src[k] == match.dst) {
+                    return false;
+                }
+            }
+        }
+        cuda_ctx->deferred_reduction = { match.experts, match.expert_scale, match.weights, match.dst, join };
+        return true;
+    }
+    return false;
+}
+
+static void ggml_cuda_launch_deferred_reduction(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+    const ggml_cuda_deferred_reduction d = cuda_ctx->deferred_reduction;
+    cuda_ctx->deferred_reduction = {};
+    ggml_tensor * join = cgraph->nodes[i];
+
+    bool only_join = true;
+    for (int j = 0; j < cgraph->n_nodes && only_join; ++j) {
+        const ggml_tensor * n = cgraph->nodes[j];
+        if (n == join) {
+            continue;
+        }
+        only_join = n->view_src != d.dst;
+        for (int k = 0; k < GGML_MAX_SRC && only_join; ++k) {
+            only_join = n->src[k] != d.dst;
+        }
+    }
+
+    if (only_join) {
+        const ggml_tensor * other = join->src[0] == d.dst ? join->src[1] : join->src[0];
+        ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, d.experts, d.expert_scale, d.weights, join, other);
+        cuda_ctx->hoisted_nodes.push_back(join);
+        cuda_ctx->src1_cache_invalidate_if_written(join);
+        ggml_cuda_moe_router_invalidate(*cuda_ctx, join);
+    } else {
+        ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, d.experts, d.expert_scale, d.weights, d.dst);
+    }
+}
+
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    if (cuda_ctx->deferred_reduction.join == cgraph->nodes[i]) {
+        ggml_cuda_launch_deferred_reduction(cuda_ctx, cgraph, i);
+        if (cuda_ctx->is_hoisted(cgraph->nodes[i])) {
+            return 0;
+        }
+    }
+
     if (int n = ggml_cuda_try_fuse_argmax_rows(cuda_ctx, cgraph, i)) {
         return n;
     }
@@ -2780,8 +2853,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             const int output_idx = i + match.node_count - 1;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
-                ggml_cuda_op_moe_weighted_reduction(
-                    *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
+                if (!ggml_cuda_defer_moe_weighted_reduction(cuda_ctx, node, match)) {
+                    ggml_cuda_op_moe_weighted_reduction(
+                        *cuda_ctx, match.experts, match.expert_scale, match.weights, match.dst);
+                }
                 return match.node_count - 1;
             }
         }

@@ -3575,6 +3575,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             cuda_ctx->src1_cache_release();
             ggml_cuda_moe_router_reset(*cuda_ctx);
             cuda_ctx->hoisted_nodes.clear();
+            cuda_ctx->deferred_reduction = {};
 
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];

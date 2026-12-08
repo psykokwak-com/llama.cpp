@@ -220,6 +220,14 @@ struct ggml_cuda_src1_cache {
 
 struct ggml_cuda_moe_router_state;
 
+struct ggml_cuda_deferred_reduction {
+    const ggml_tensor * experts      = nullptr;
+    const ggml_tensor * expert_scale = nullptr;
+    const ggml_tensor * weights      = nullptr;
+    ggml_tensor *       dst          = nullptr;
+    const ggml_tensor * join         = nullptr;
+};
+
 struct ggml_backend_cuda_context {
     int device;
     std::string name;
@@ -326,6 +334,7 @@ struct ggml_backend_cuda_context {
 
     ggml_cuda_src1_cache src1_caches[GGML_CUDA_MAX_STREAMS];
     ggml_cuda_moe_router_state * moe_router = nullptr;
+    ggml_cuda_deferred_reduction deferred_reduction;
 
     ggml_cuda_src1_cache & src1_cache() {
         return src1_caches[curr_stream_no];
