@@ -74,8 +74,8 @@ static constexpr __host__ __device__ int mmq_few_nunits_stage(const ggml_type ty
     return single_unit || type == GGML_TYPE_Q6_K || type == GGML_TYPE_F8_E4M3 || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
 }
 
-// A third ring stage only makes Q6_K faster, the other types get slower on large matrices.
-// Wide Q8_0 (single_unit) uses 1 stage (17 KB) to double occupancy from 2 to 4 CTAs/SM.
+// A third ring stage only makes small/medium Q6_K faster, the other types get slower on large matrices.
+// Wide Q8_0 and Q6_K (single_unit) use 1 stage to raise SM occupancy to 4 CTAs/SM.
 static constexpr __host__ __device__ int mmq_few_nstages(const ggml_type type, const int ncl = 1, const bool single_unit = false) {
     return ncl > 1 ? MMQ_FEW_NSTAGES_CLUSTER : single_unit ? 1 : type == GGML_TYPE_Q6_K ? 3 : 2;
 }
@@ -793,7 +793,7 @@ static __device__ __forceinline__ void mmq_few_write_back(
 // fp4: NVFP4 src0 with 4-bit src1, which has a scale per column in y_scale. x_scale is an optional scale of all of src0 (NVFP4, F8_E4M3).
 // glu: the tile rows 0-7 are rows of x_gate and the rows 8-15 the same rows of x. The sum of a row does not depend on the other rows of its tile.
 template <ggml_type type, int ncg, int nmt, bool has_ids, bool fp4, int ncl, bool single_unit = false, bool glu = false>
-__launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), 1)
+__launch_bounds__(MMQ_FEW_NWARPS*ggml_cuda_get_physical_warp_size(), (single_unit && type == GGML_TYPE_Q6_K) ? 4 : 1)
 static __global__ void mul_mat_q_few(
         const char * x, const int4 * y_ptr, const float * y_scale, const float * x_scale, void * dst,
         const int nunits, const int nrows_x, const int ncols_dst, const int64_t stride_row_x, const int stride_col_dst,
@@ -875,7 +875,8 @@ static __global__ void mul_mat_q_few(
                 if constexpr (unaligned) {
                     const int off = (uintptr_t) src % 16;
                     if (16*ic < off + nunits_stage*unit_size) {
-                        cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
+                        constexpr int cp_preload = (type == GGML_TYPE_Q6_K && single_unit) ? 128 : 0;
+                        cp_async_cg_16<cp_preload>(dst_stage + i*sram_stride + 16*ic, src - off + 16*ic);
                     }
                 } else {
                     cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src + 16*ic);
@@ -926,9 +927,14 @@ static __global__ void mul_mat_q_few(
     float sum[nmt][ncg][4] = {{{0.0f}}};
 
     if constexpr (single_unit) {
-        // Same unit order as nunits_stage==2, so the sums stay bit-exact.
+        // Match the non-single_unit warp summation order so the sums stay bit-exact:
+        // Q6_K already uses nunits_stage==1 (stride nwarps), while Q8_0 pairs units as nunits_stage==2.
         auto iu_at = [&](const int it) -> int {
-            return (it >> 1)*(2*nwarps) + 2*warp + (it & 1);
+            if constexpr (type == GGML_TYPE_Q6_K) {
+                return it*nwarps + warp;
+            } else {
+                return (it >> 1)*(2*nwarps) + 2*warp + (it & 1);
+            }
         };
         if constexpr (nstages == 1) {
             const int iu_first = iu_at(0);
@@ -943,6 +949,8 @@ static __global__ void mul_mat_q_few(
             y_frag_t yf[1][ncg];
             if (iu_first < nunits) {
                 load_y(yf[0], iu_first);
+            } else {
+                ggml_cuda_pdl_lc();
             }
             for (int iter = 0; ; ++iter) {
                 const int iu0 = iu_at(iter);
@@ -1574,7 +1582,16 @@ static bool mmq_few_use_cluster(const ggml_type type, const int ncg, const int n
 static bool mmq_few_use_single_unit(const ggml_type type, const int ncg, const int nmt, const int nunits, const int64_t nrows_x) {
     const int nsm = ggml_cuda_info().devices[ggml_cuda_get_device()].nsm;
     const int64_t ntiles = (nrows_x + MMQ_FEW_NROWS - 1) / MMQ_FEW_NROWS;
-    return type == GGML_TYPE_Q8_0 && ncg == 1 && nmt == 1 && ntiles > 2*nsm && nunits >= 2*MMQ_FEW_NWARPS && nunits % 2 == 0;
+    if (ncg != 1 || nmt != 1 || ntiles <= 2*nsm) {
+        return false;
+    }
+    if (type == GGML_TYPE_Q8_0) {
+        return nunits >= 2*MMQ_FEW_NWARPS && nunits % 2 == 0;
+    }
+    if (type == GGML_TYPE_Q6_K) {
+        return nunits >= MMQ_FEW_NWARPS;
+    }
+    return false;
 }
 
 // MUL_MAT_ID: grid y is the pairs, the kernel takes the expert from the pair and does not use the channel and sample ratios.
@@ -1588,7 +1605,8 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
     const int nunits = ne00 / QK_K;
     GGML_ASSERT(nunits % mmq_few_nunits_stage(type, ncg, nmt, fp4, single_unit) == 0);
 
-    if constexpr (!single_unit && ncl == 1 && !has_ids && !fp4 && ncg == 1 && nmt == 1 && type == GGML_TYPE_Q8_0) {
+    if constexpr (!single_unit && ncl == 1 && !has_ids && !fp4 && ncg == 1 && nmt == 1 &&
+            (type == GGML_TYPE_Q8_0 || (type == GGML_TYPE_Q6_K && !glu))) {
         if (mmq_few_use_single_unit(type, ncg, nmt, nunits, ne01)) {
             launch_mul_mat_q_few<type, ncg, nmt, has_ids, fp4, ncl, true, glu>(src0, src1, dst, src1_q, y_scale, x_scale, stream, pairs, npairs_max,
                 x_gate, glu_op, glu_limit);
