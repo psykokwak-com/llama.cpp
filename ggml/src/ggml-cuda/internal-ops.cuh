@@ -67,7 +67,9 @@ void ggml_cuda_internal_dflash2_conv_add_rms_norm_mul(
         const ggml_tensor * w_norm,
         bool                write_add,
         bool                preload_prev,
-        bool                alias_inputs);
+        bool                alias_inputs,
+        void              * q8 = nullptr,
+        int                 q8_layout = -1);
 
 void ggml_cuda_op_ple_gate_norm(
         ggml_backend_cuda_context & ctx,

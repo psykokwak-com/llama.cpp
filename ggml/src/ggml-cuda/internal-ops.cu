@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "common-reduce.cuh"
 #include "internal-ops.cuh"
+#include "quantize.cuh"
 #include "top-k-mask.cuh"
 #include "unary.cuh"
 
@@ -1181,13 +1182,46 @@ static bool ggml_cuda_internal_is_weight(const ggml_tensor * t) {
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
 }
 
+#if !defined(GGML_USE_HIP)
+static __device__ __forceinline__ void dflash2_store_mmq_few_q8_1(
+        const float4 v, int4 * q8, const int q8_layout, const int u, const int iu, const int t, const int T) {
+    const int ncg = (T + MMQ_FEW_NCOLS - 1) / MMQ_FEW_NCOLS;
+    const int cg  = t / MMQ_FEW_NCOLS;
+    const int col = t % MMQ_FEW_NCOLS;
+    int4 * yg = q8 + (u * ncg + cg) * MMQ_FEW_Q8_1_INT4;
+    if (q8_layout == GGML_CUDA_Q8_1_MMQ_FEW_DS4) {
+        quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_DS4, false>(v, yg, iu, col);
+    } else {
+        quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_D4, false>(v, yg, iu, col);
+    }
+    if (t == T - 1) {
+        const int sub_block = iu / QK8_1;
+        const int k_in_sub  = iu % QK8_1;
+        for (int gp = col + 1; gp < MMQ_FEW_NCOLS; ++gp) {
+            ((int *) (yg + (sub_block/2)*WARP_SIZE + 4*gp + (k_in_sub % 16)/4))[2*(sub_block % 2) + k_in_sub/16] = 0;
+            if (k_in_sub == 0) {
+                int4 * ds = yg + 4*WARP_SIZE + 4*(gp/2) + sub_block/2;
+                if (q8_layout == GGML_CUDA_Q8_1_MMQ_FEW_DS4) {
+                    ((half2 *) ds)[2*(sub_block % 2) + gp % 2] = make_half2(0.0f, 0.0f);
+                } else {
+                    ((float *) ds)[2*(sub_block % 2) + gp % 2] = 0.0f;
+                }
+            }
+        }
+    }
+}
+#endif // !defined(GGML_USE_HIP)
+
 template <bool preload_base, bool preload_hidden>
 static __global__ void dflash2_conv_f32_k2_vec4(
         const float4 * __restrict__ hidden,
         const float  * __restrict__ dynamic,
         const float4 * __restrict__ base,
         float4       * __restrict__ dst,
+        int4         * __restrict__ q8,
+        const int q8_layout,
         const int H4,
+        const int T,
         const int G4,
         const int n_groups,
         const int B,
@@ -1247,7 +1281,15 @@ static __global__ void dflash2_conv_f32_k2_vec4(
         sz += (d1 + b1.z) * h1.z;
         sw += (d1 + b1.w) * h1.w;
     }
-    dst[t * H4 + c4] = make_float4(sx, sy, sz, sw);
+    const float4 out = make_float4(sx, sy, sz, sw);
+    dst[t * H4 + c4] = out;
+#if !defined(GGML_USE_HIP)
+    if (q8 != nullptr) {
+        dflash2_store_mmq_few_q8_1(out, q8, q8_layout, blockIdx.x, (c4 & 63) * 4, t, T);
+    }
+#else
+    GGML_UNUSED_VARS(q8, q8_layout, T);
+#endif // !defined(GGML_USE_HIP)
 }
 
 // all reads finish before any write, so add_dst/mul_dst may alias hidden/dynamic/res
@@ -1260,6 +1302,8 @@ static __global__ void dflash2_conv_add_rms_norm_mul_f32_k2_vec4_small_t(
         const float4 * __restrict__ w_norm,
         float4       * add_dst,
         float4       * mul_dst,
+        int4         * __restrict__ q8,
+        const int   q8_layout,
         const int   H,
         const int   H4,
         const int   T,
@@ -1400,6 +1444,13 @@ static __global__ void dflash2_conv_add_rms_norm_mul_f32_k2_vec4_small_t(
                 r.z *= wn.z;
                 r.w *= wn.w;
                 mul_dst[t * H4 + tid] = r;
+#if !defined(GGML_USE_HIP)
+                if (q8 != nullptr) {
+                    dflash2_store_mmq_few_q8_1(r, q8, q8_layout, tid / 64, (tid & 63) * 4, t, T);
+                }
+#else
+                GGML_UNUSED_VARS(q8, q8_layout);
+#endif // !defined(GGML_USE_HIP)
             }
         }
     }
@@ -1416,6 +1467,8 @@ static __global__ void dflash2_conv_add_rms_norm_mul_f32_k2_vec4(
         const float4 * __restrict__ w_norm,
         float4       * add_dst,
         float4       * mul_dst,
+        int4         * __restrict__ q8,
+        const int   q8_layout,
         const int   H,
         const int   H4,
         const int   G4,
@@ -1516,6 +1569,13 @@ static __global__ void dflash2_conv_add_rms_norm_mul_f32_k2_vec4(
         r.z *= wn.z;
         r.w *= wn.w;
         mul_dst[t * H4 + tid] = r;
+#if !defined(GGML_USE_HIP)
+        if (q8 != nullptr) {
+            dflash2_store_mmq_few_q8_1(r, q8, q8_layout, tid / 64, (tid & 63) * 4, t, gridDim.x);
+        }
+#else
+        GGML_UNUSED_VARS(q8, q8_layout);
+#endif // !defined(GGML_USE_HIP)
     }
 }
 
@@ -1558,19 +1618,29 @@ static void ggml_cuda_internal_dflash2_conv(
             }
         }
 
+        int4 * q8        = nullptr;
+        int    q8_layout = -1;
+#if !defined(GGML_USE_HIP)
+        if (cgraph != nullptr && node_idx >= 0 && (H % QK_K) == 0 && ggml_cuda_info().devices[ctx.device].warp_size == 32) {
+            q8 = (int4 *) ggml_cuda_q8_1_prefill(ctx, cgraph, node_idx + 1, dst,
+                ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMQ_FEW_D4) |
+                ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMQ_FEW_DS4), &q8_layout);
+        }
+#endif // !defined(GGML_USE_HIP)
+
         const ggml_cuda_kernel_launch_params lp{ dim3((unsigned int) num_blks, (unsigned int) T, 1), dim3(64), 0, ctx.stream() };
         if (preload_base && preload_hidden) {
             ggml_cuda_kernel_launch(dflash2_conv_f32_k2_vec4<true, true>, lp,
                 (const float4 *) hidden->data, (const float *) dynamic->data, (const float4 *) base->data,
-                (float4 *) dst->data, H4, G4, n_groups, (int) block_size, (int) side);
+                (float4 *) dst->data, q8, q8_layout, H4, (int) T, G4, n_groups, (int) block_size, (int) side);
         } else if (preload_base) {
             ggml_cuda_kernel_launch(dflash2_conv_f32_k2_vec4<true, false>, lp,
                 (const float4 *) hidden->data, (const float *) dynamic->data, (const float4 *) base->data,
-                (float4 *) dst->data, H4, G4, n_groups, (int) block_size, (int) side);
+                (float4 *) dst->data, q8, q8_layout, H4, (int) T, G4, n_groups, (int) block_size, (int) side);
         } else {
             ggml_cuda_kernel_launch(dflash2_conv_f32_k2_vec4<false, false>, lp,
                 (const float4 *) hidden->data, (const float *) dynamic->data, (const float4 *) base->data,
-                (float4 *) dst->data, H4, G4, n_groups, (int) block_size, (int) side);
+                (float4 *) dst->data, q8, q8_layout, H4, (int) T, G4, n_groups, (int) block_size, (int) side);
         }
         return;
     }
@@ -1652,6 +1722,8 @@ static void ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_launch_clustered(
         const float4 * w_norm,
         float4       * add_dst,
         float4       * mul_dst,
+        int4         * q8,
+        int q8_layout,
         int H, int H4, int T, int G4, int n_groups, int B, int side, float eps) {
     auto kernel = dflash2_conv_add_rms_norm_mul_f32_k2_vec4<block_size, preload_prev, write_add, true>;
 
@@ -1677,7 +1749,7 @@ static void ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_launch_clustered(
     cfg.attrs            = attrs;
     cfg.numAttrs         = nattrs;
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel,
-        hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, G4, n_groups, B, side, eps));
+        hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, G4, n_groups, B, side, eps));
 }
 #endif
 
@@ -1692,6 +1764,8 @@ static void ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_launch(
         const float4 * w_norm,
         float4       * add_dst,
         float4       * mul_dst,
+        int4         * q8,
+        int q8_layout,
         int H, int H4, int T, int G4, int n_groups, int B, int side, float eps,
         bool write_add, bool preload_prev, bool alias_inputs) {
     if (alias_inputs) {
@@ -1701,18 +1775,18 @@ static void ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_launch(
             if (preload_prev) {
                 if (write_add) {
                     ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_launch_clustered<block_size, true, true>(
-                        stream, hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, T, G4, n_groups, B, side, eps);
+                        stream, hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, T, G4, n_groups, B, side, eps);
                 } else {
                     ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_launch_clustered<block_size, true, false>(
-                        stream, hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, T, G4, n_groups, B, side, eps);
+                        stream, hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, T, G4, n_groups, B, side, eps);
                 }
             } else {
                 if (write_add) {
                     ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_launch_clustered<block_size, false, true>(
-                        stream, hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, T, G4, n_groups, B, side, eps);
+                        stream, hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, T, G4, n_groups, B, side, eps);
                 } else {
                     ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_launch_clustered<block_size, false, false>(
-                        stream, hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, T, G4, n_groups, B, side, eps);
+                        stream, hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, T, G4, n_groups, B, side, eps);
                 }
             }
             return;
@@ -1724,18 +1798,18 @@ static void ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_launch(
         if (preload_prev) {
             if (write_add) {
                 ggml_cuda_kernel_launch(dflash2_conv_add_rms_norm_mul_f32_k2_vec4_small_t<block_size, true, true>, lp,
-                    hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, T, G4, n_groups, B, side, eps);
+                    hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, T, G4, n_groups, B, side, eps);
             } else {
                 ggml_cuda_kernel_launch(dflash2_conv_add_rms_norm_mul_f32_k2_vec4_small_t<block_size, true, false>, lp,
-                    hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, T, G4, n_groups, B, side, eps);
+                    hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, T, G4, n_groups, B, side, eps);
             }
         } else {
             if (write_add) {
                 ggml_cuda_kernel_launch(dflash2_conv_add_rms_norm_mul_f32_k2_vec4_small_t<block_size, false, true>, lp,
-                    hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, T, G4, n_groups, B, side, eps);
+                    hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, T, G4, n_groups, B, side, eps);
             } else {
                 ggml_cuda_kernel_launch(dflash2_conv_add_rms_norm_mul_f32_k2_vec4_small_t<block_size, false, false>, lp,
-                    hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, T, G4, n_groups, B, side, eps);
+                    hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, T, G4, n_groups, B, side, eps);
             }
         }
         return;
@@ -1745,18 +1819,18 @@ static void ggml_cuda_internal_dflash2_conv_add_rms_norm_mul_launch(
     if (preload_prev) {
         if (write_add) {
             ggml_cuda_kernel_launch(dflash2_conv_add_rms_norm_mul_f32_k2_vec4<block_size, true, true, false>, lp,
-                hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, G4, n_groups, B, side, eps);
+                hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, G4, n_groups, B, side, eps);
         } else {
             ggml_cuda_kernel_launch(dflash2_conv_add_rms_norm_mul_f32_k2_vec4<block_size, true, false, false>, lp,
-                hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, G4, n_groups, B, side, eps);
+                hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, G4, n_groups, B, side, eps);
         }
     } else {
         if (write_add) {
             ggml_cuda_kernel_launch(dflash2_conv_add_rms_norm_mul_f32_k2_vec4<block_size, false, true, false>, lp,
-                hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, G4, n_groups, B, side, eps);
+                hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, G4, n_groups, B, side, eps);
         } else {
             ggml_cuda_kernel_launch(dflash2_conv_add_rms_norm_mul_f32_k2_vec4<block_size, false, false, false>, lp,
-                hidden, dynamic, base, res, w_norm, add_dst, mul_dst, H, H4, G4, n_groups, B, side, eps);
+                hidden, dynamic, base, res, w_norm, add_dst, mul_dst, q8, q8_layout, H, H4, G4, n_groups, B, side, eps);
         }
     }
 }
@@ -1771,7 +1845,9 @@ void ggml_cuda_internal_dflash2_conv_add_rms_norm_mul(
         const ggml_tensor * w_norm,
         bool                write_add,
         bool                preload_prev,
-        bool                alias_inputs) {
+        bool                alias_inputs,
+        void              * q8,
+        int                 q8_layout) {
     const ggml_tensor * hidden  = conv->src[0];
     const ggml_tensor * dynamic = conv->src[1];
     const ggml_tensor * base    = conv->src[2];
@@ -1798,6 +1874,7 @@ void ggml_cuda_internal_dflash2_conv_add_rms_norm_mul(
             (const float4 *) hidden->data, (const float *) dynamic->data, (const float4 *) base->data,
             (const float4 *) res->data, (const float4 *) w_norm->data,
             write_add ? (float4 *) add->data : nullptr, (float4 *) mul->data,
+            (int4 *) q8, q8_layout,
             H, H4, T, G4, n_groups, block_size, side, eps, write_add, preload_prev, alias_inputs);
     };
 

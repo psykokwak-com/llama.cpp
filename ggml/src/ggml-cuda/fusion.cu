@@ -3058,7 +3058,18 @@ static int ggml_cuda_try_fuse_dflash2_conv(ggml_backend_cuda_context * cuda_ctx,
         }
     }
 
-    ggml_cuda_internal_dflash2_conv_add_rms_norm_mul(*cuda_ctx, conv, add, res, rms, mul, w_norm, write_add, preload_prev, alias_inputs);
+    void * q8        = nullptr;
+    int    q8_layout = -1;
+#if !defined(GGML_USE_HIP)
+    if (mul->ne[0] % QK_K == 0 && mul->ne[2] == 1 && mul->ne[3] == 1 &&
+            ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
+        q8 = ggml_cuda_q8_1_prefill(*cuda_ctx, cgraph, i + 4, mul,
+            ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMQ_FEW_D4) |
+            ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMQ_FEW_DS4), &q8_layout);
+    }
+#endif // !defined(GGML_USE_HIP)
+
+    ggml_cuda_internal_dflash2_conv_add_rms_norm_mul(*cuda_ctx, conv, add, res, rms, mul, w_norm, write_add, preload_prev, alias_inputs, q8, q8_layout);
     return 3;
 }
 
