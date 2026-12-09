@@ -4424,6 +4424,39 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             continue;
         }
 
+        ggml_tensor * join_node = join < n ? cgraph->nodes[join] : nullptr;
+
+        // Short-context FLASH_ATTN_EXT forks (no indexer inner-join): run small projections (indexer.k, K, V)
+        // ahead of wide Q so Q does not saturate all SMs before the small branches launch
+        if (join_node && join_node->op == GGML_OP_FLASH_ATTN_EXT && n_extra == 0 && n_streams >= 4) {
+            std::vector<size_t> mm_bytes(n_streams, 0);
+            for (int r = 0; r < nr; ++r) {
+                const ggml_tensor * node = cgraph->nodes[f + 1 + r];
+                if (node->op == GGML_OP_MUL_MAT && node->src[0]) {
+                    mm_bytes[comp[r]] += ggml_nbytes(node->src[0]);
+                }
+            }
+            std::vector<int> perm(n_streams);
+            for (int c = 0; c < n_streams; ++c) {
+                perm[c] = c;
+            }
+            std::stable_sort(perm.begin(), perm.end(), [&](int a, int b) {
+                const bool ma = mm_bytes[a] > 0;
+                const bool mb = mm_bytes[b] > 0;
+                if (ma != mb) {
+                    return ma;
+                }
+                return mm_bytes[a] < mm_bytes[b];
+            });
+            std::vector<int> inv(n_streams);
+            for (int i = 0; i < n_streams; ++i) {
+                inv[perm[i]] = i;
+            }
+            for (int r = 0; r < nr; ++r) {
+                comp[r] = inv[comp[r]];
+            }
+        }
+
         // the inner chains go before the branches that wait for them
         std::vector<ggml_tensor *> order;
         std::vector<int>           order_comp;
@@ -4458,7 +4491,6 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
             }
         }
 
-        ggml_tensor * join_node = join < n ? cgraph->nodes[join] : nullptr;
         ggml_tensor * dep_node  = join < n ? join_node : order.back();
         ggml_cuda_concurrent_event event(n_streams);
         event.join_node = join_node;
