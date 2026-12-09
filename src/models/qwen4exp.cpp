@@ -1385,10 +1385,12 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
         cur = ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens, cur->nb[1], 0);
     } else {
         // cast here so the f16 conversion that flash attention would do up front overlaps the indexer
-        static const bool kv_f16 = [] {
+        static const int kv_f16_env = [] {
             const char * env = getenv("LLAMA_QSA_KV_F16");
-            return env == nullptr || atoi(env) != 0;
+            return env == nullptr ? -1 : (atoi(env) != 0 ? 1 : 0);
         }();
+        const bool native_q4_0 = k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0 && k->ne[0] == 256 && v->ne[0] == 256;
+        const bool kv_f16 = kv_f16_env < 0 ? !native_q4_0 : kv_f16_env != 0;
         if (kv_f16 && cparams.flash_attn && n_tokens > 2 && k->ne[2] < 4096 && ggml_is_quantized(k->type) &&
                 ggml_is_quantized(v->type) && ggml_is_contiguous(k) && ggml_is_contiguous(v)) {
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
