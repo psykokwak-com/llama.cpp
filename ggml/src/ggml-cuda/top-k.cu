@@ -219,22 +219,32 @@ static __global__ void top_k_iota_kernel(int * dst_ptr, int ncols, int64_t nrows
 }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-// ties go to the lowest col, and 0ULL is below every valid entry since ~uint32_t(col) >= 0x80000000u
-static __device__ __forceinline__ uint64_t top_k_pack(float v, int col) {
-    return ((uint64_t) top_k_float_to_ordered(v) << 32) | (uint32_t) (~col);
+static __device__ __forceinline__ float top_k_ordered_to_float(uint32_t o) {
+    const uint32_t mask = (o & 0x80000000U) ? 0x80000000U : 0xFFFFFFFFU;
+    return __uint_as_float(o ^ mask);
 }
 
-// my_val holds the warp's top 32 in descending order, lane 0 the best
-static __device__ __forceinline__ void warp_topk_merge(uint64_t & my_val, uint64_t cand, int k, int lane) {
-    const uint64_t kth = __shfl_sync(0xffffffff, my_val, k - 1);
-    const bool better  = cand > kth;
-    if (!__any_sync(0xffffffff, better)) {
-        return;
+// ties go to the lowest col, and 0ULL is below every valid entry since ~uint32_t(col) >= 0x80000000u
+static __device__ __forceinline__ uint64_t top_k_pack_ord(uint32_t o, int col) {
+    return ((uint64_t) o << 32) | (uint32_t) (~col);
+}
+
+static __device__ __forceinline__ void warp_sort_desc(uint64_t & v, int lane) {
+#pragma unroll
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool block_desc = ((lane & size) == 0);
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const uint64_t other       = __shfl_xor_sync(0xffffffff, v, stride);
+            const bool     want_bigger = ((lane & stride) == 0) == block_desc;
+            if ((other > v) == want_bigger) {
+                v = other;
+            }
+        }
     }
-    if (!better) {
-        cand = 0ULL;
-    }
-    // ascending, opposite to my_val
+}
+
+static __device__ __forceinline__ void warp_topk_merge_uncond(uint64_t & my_val, uint64_t cand, int lane) {
 #pragma unroll
     for (int size = 2; size <= 32; size <<= 1) {
         const bool dir = ((lane & size) == 0);
@@ -260,22 +270,33 @@ static __device__ __forceinline__ void warp_topk_merge(uint64_t & my_val, uint64
     }
 }
 
-template <int NWARPS>
-static __device__ __forceinline__ void warp_topk_reduce_block(uint64_t & my_val, int k, int lane, int warp) {
-    __shared__ uint64_t s_val[NWARPS][32];
-    if (lane >= k) {
-        my_val = 0ULL;
+// my_val holds the warp's top 32 in descending order, lane 0 the best
+static __device__ __forceinline__ void warp_topk_merge(uint64_t & my_val, uint64_t cand, int k, int lane) {
+    const uint64_t kth = __shfl_sync(0xffffffff, my_val, k - 1);
+    const bool better  = cand > kth;
+    if (!__any_sync(0xffffffff, better)) {
+        return;
+    }
+    if (!better) {
+        cand = 0ULL;
+    }
+    warp_topk_merge_uncond(my_val, cand, lane);
+}
+
+static __device__ __forceinline__ void warp_topk_merge_sorted(uint64_t & my_val, const uint64_t * other_desc, int k, int lane) {
+    const uint64_t cand = other_desc[31 - lane];
+    if (cand > my_val) {
+        my_val = cand;
     }
 #pragma unroll
-    for (int stride = 1; stride < NWARPS; stride <<= 1) {
-        if (warp % (2 * stride) == stride) {
-            s_val[warp][lane] = my_val;
+    for (int stride = 16; stride > 0; stride >>= 1) {
+        const uint64_t other = __shfl_xor_sync(0xffffffff, my_val, stride);
+        if ((other > my_val) == ((lane & stride) == 0)) {
+            my_val = other;
         }
-        __syncthreads();
-        if (warp % (2 * stride) == 0) {
-            warp_topk_merge(my_val, s_val[warp + stride][lane], k, lane);
-        }
-        __syncthreads();
+    }
+    if (lane >= k) {
+        my_val = 0ULL;
     }
 }
 
@@ -297,84 +318,78 @@ struct top_k_rows_list {
     __device__ int *         dst_row(const int row) const { return dst[row]; }
 };
 
+// Cyclic cache-line sub-blocks (32 floats each, stride n_sub) break BPE token-ID clustering.
+// Stage 1 finds only each sub-block's maximum; its k-th largest is a lower bound on the global k-th element,
+// so Stage 2 only re-scans the k - 1 sub-blocks whose maximum strictly exceeds that bound.
 template <int NWARPS, typename rows_t>
 static __global__ void top_k_small_stage1(
         const rows_t rows,
         uint64_t * tmp_packed_ptr,
-        int ncols, int k, int blocks_per_row) {
+        int ncols, int n_sub) {
     uint64_t * GGML_CUDA_RESTRICT tmp_packed = tmp_packed_ptr;
     ggml_cuda_pdl_lc();
-    constexpr int BLOCK_SIZE = NWARPS * 32;
-    const int row       = blockIdx.y;
-    const int row_block = blockIdx.x;
-    const int tid       = threadIdx.x;
-    const int lane      = tid & 31;
-    const int warp      = tid >> 5;
+    const int row   = blockIdx.y;
+    const int tid   = threadIdx.x;
+    const int lane  = tid & 31;
+    const int warp  = tid >> 5;
+    const int sub   = (blockIdx.x * NWARPS + warp) * 4 + (lane >> 3);
+    const int l8    = lane & 7;
 
     const float * GGML_CUDA_RESTRICT row_src = rows.src_row(row);
     ggml_cuda_pdl_sync();
-    const int64_t cols_per_blk = (((int64_t) ncols + blocks_per_row - 1) / blocks_per_row + 3) & ~3LL;
-    const int64_t col_begin    = (int64_t) row_block * cols_per_blk;
-    const int64_t col_end      = min(col_begin + cols_per_blk, (int64_t) ncols);
-
-    const bool aligned4 = (((uintptr_t) row_src) & 15u) == 0;
-    const int64_t vec_end = aligned4 ? (col_begin + ((col_end - col_begin) & ~3LL)) : col_begin;
-
-    // seeding with the lane maxima puts the k-th best near the final threshold, so almost every merge is rejected by one vote
-    uint64_t lane_max = 0ULL;
-    auto keep_max = [&](const uint64_t p) {
-        lane_max = p > lane_max ? p : lane_max;
-    };
-    for (int64_t c0 = col_begin + warp * 128 + lane * 4; c0 < vec_end; c0 += BLOCK_SIZE * 4) {
-        const float4 v4 = *(const float4 *) (row_src + c0);
-        keep_max(top_k_pack(v4.x, (int) (c0 + 0)));
-        keep_max(top_k_pack(v4.y, (int) (c0 + 1)));
-        keep_max(top_k_pack(v4.z, (int) (c0 + 2)));
-        keep_max(top_k_pack(v4.w, (int) (c0 + 3)));
-    }
-    for (int64_t col = vec_end + warp * 32 + lane; col < col_end; col += BLOCK_SIZE) {
-        keep_max(top_k_pack(row_src[col], (int) col));
+    if (sub >= n_sub) {
+        return;
     }
 
-    uint64_t my_val = 0ULL;
-    warp_topk_merge(my_val, lane_max, k, lane);
+    const bool aligned4    = (((uintptr_t) row_src) & 15u) == 0;
+    const int  n_chunks    = (ncols + 31) >> 5;
+    const int  full_chunks = ncols >> 5;
 
-    auto unseeded = [&](const uint64_t p) {
-        return p == lane_max ? 0ULL : p;
+    uint32_t bo = 0;
+    int      bc = -1;
+    auto upd = [&](const uint32_t o, const int c) {
+        if (bc < 0 || o > bo) {
+            bo = o;
+            bc = c;
+        }
     };
-    for (int64_t base = col_begin + warp * 128; base < vec_end; base += BLOCK_SIZE * 4) {
-        const int64_t c0 = base + lane * 4;
-        if (base + 127 < vec_end) {
+
+    if (aligned4) {
+        int ch = sub;
+        for (; ch < full_chunks; ch += n_sub) {
+            const int    c0 = (ch << 5) + (l8 << 2);
             const float4 v4 = *(const float4 *) (row_src + c0);
-            warp_topk_merge(my_val, unseeded(top_k_pack(v4.x, (int) (c0 + 0))), k, lane);
-            warp_topk_merge(my_val, unseeded(top_k_pack(v4.y, (int) (c0 + 1))), k, lane);
-            warp_topk_merge(my_val, unseeded(top_k_pack(v4.z, (int) (c0 + 2))), k, lane);
-            warp_topk_merge(my_val, unseeded(top_k_pack(v4.w, (int) (c0 + 3))), k, lane);
-        } else {
-            float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            const bool valid = (c0 + 3 < vec_end);
-            if (valid) {
-                v4 = *(const float4 *) (row_src + c0);
+            upd(top_k_float_to_ordered(v4.x), c0 + 0);
+            upd(top_k_float_to_ordered(v4.y), c0 + 1);
+            upd(top_k_float_to_ordered(v4.z), c0 + 2);
+            upd(top_k_float_to_ordered(v4.w), c0 + 3);
+        }
+        if (ch < n_chunks) {
+            const int base = ch << 5;
+            for (int c = base + l8; c < ncols; c += 8) {
+                upd(top_k_float_to_ordered(row_src[c]), c);
             }
-            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.x, (int) (c0 + 0))) : 0ULL, k, lane);
-            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.y, (int) (c0 + 1))) : 0ULL, k, lane);
-            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.z, (int) (c0 + 2))) : 0ULL, k, lane);
-            warp_topk_merge(my_val, valid ? unseeded(top_k_pack(v4.w, (int) (c0 + 3))) : 0ULL, k, lane);
+        }
+    } else {
+        for (int ch = sub; ch < n_chunks; ch += n_sub) {
+            const int base = ch << 5;
+            const int end  = min(base + 32, ncols);
+            for (int c = base + l8; c < end; c += 8) {
+                upd(top_k_float_to_ordered(row_src[c]), c);
+            }
         }
     }
-    for (int64_t base = vec_end + warp * 32; base < col_end; base += BLOCK_SIZE) {
-        const int64_t col = base + lane;
-        const uint64_t p  = col < col_end ? unseeded(top_k_pack(row_src[col], (int) col)) : 0ULL;
-        warp_topk_merge(my_val, p, k, lane);
-    }
 
-    warp_topk_reduce_block<NWARPS>(my_val, k, lane, warp);
-
-    if (warp == 0) {
-        if (lane < k) {
-            const size_t out_off = ((size_t) row * blocks_per_row + row_block) * k + lane;
-            tmp_packed[out_off] = my_val;
+    uint64_t mx = bc >= 0 ? top_k_pack_ord(bo, bc) : 0ULL;
+#pragma unroll
+    for (int off = 4; off > 0; off >>= 1) {
+        const uint64_t other = __shfl_xor_sync(0xffffffff, mx, off);
+        if (other > mx) {
+            mx = other;
         }
+    }
+    if (l8 == 0) {
+        tmp_packed[(size_t) row * n_sub + sub] = mx;
     }
 }
 
@@ -382,37 +397,242 @@ template <int NWARPS, typename rows_t>
 static __global__ void top_k_small_stage2(
         const uint64_t * tmp_packed_ptr,
         const rows_t rows,
-        int n_cand, int k) {
+        int ncols, int k, int n_sub) {
     ggml_cuda_pdl_lc();
-    constexpr int BLOCK_SIZE = NWARPS * 32;
-    const int row  = blockIdx.x;
-    const int tid  = threadIdx.x;
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
+    const int      row     = blockIdx.x;
+    const int      tid     = threadIdx.x;
+    const int      lane    = tid & 31;
+    const int      warp    = tid >> 5;
+    const uint32_t lane_lt = (1u << lane) - 1u;
 
-    const uint64_t * GGML_CUDA_RESTRICT r_packed = tmp_packed_ptr + (size_t) row * n_cand;
+    __shared__ uint64_t s_top_sub[32];
+    __shared__ uint64_t s_wbuf[NWARPS][32];
+    __shared__ uint64_t s_flat[32];
+    __shared__ int      s_tot;
+
+    const float *    GGML_CUDA_RESTRICT row_src = rows.src_row(row);
+    const uint64_t * GGML_CUDA_RESTRICT rwmax   = tmp_packed_ptr + (size_t) row * n_sub;
     ggml_cuda_pdl_sync();
 
-    uint64_t lane_max = 0ULL;
-    for (int pos = warp * 32 + lane; pos < n_cand; pos += BLOCK_SIZE) {
-        const uint64_t cand = r_packed[pos];
-        lane_max = cand > lane_max ? cand : lane_max;
+    const bool aligned4     = (((uintptr_t) row_src) & 15u) == 0;
+    const int  active_warps = min(NWARPS, (n_sub + 31) >> 5);
+    uint64_t   bval         = 0ULL;
+    if (warp < active_warps) {
+        bval = tid < n_sub ? rwmax[tid] : 0ULL;
+        warp_sort_desc(bval, lane);
+        if (lane >= k) {
+            bval = 0ULL;
+        }
     }
-    uint64_t my_val = 0ULL;
-    warp_topk_merge(my_val, lane_max, k, lane);
-
-    for (int base = warp * 32; base < n_cand; base += BLOCK_SIZE) {
-        const int pos = base + lane;
-        const uint64_t cand = pos < n_cand ? r_packed[pos] : 0ULL;
-        warp_topk_merge(my_val, cand == lane_max ? 0ULL : cand, k, lane);
+    if (active_warps > 1) {
+#pragma unroll
+        for (int stride = 1; stride < NWARPS; stride <<= 1) {
+            if (stride < active_warps) {
+                if (warp < active_warps && (warp & (2 * stride - 1)) == stride) {
+                    s_wbuf[warp][lane] = bval;
+                }
+                __syncthreads();
+                if (warp < active_warps && (warp & (2 * stride - 1)) == 0 && warp + stride < active_warps) {
+                    warp_topk_merge_sorted(bval, s_wbuf[warp + stride], k, lane);
+                }
+                __syncthreads();
+            }
+        }
     }
-
-    warp_topk_reduce_block<NWARPS>(my_val, k, lane, warp);
-
     if (warp == 0) {
         if (lane < k) {
-            rows.dst_row(row)[lane] = (int) (~(uint32_t) my_val);
+            s_top_sub[lane] = bval;
+            s_flat[lane]    = bval;
         }
+        if (lane == 0) {
+            s_tot = k;
+        }
+    }
+    __syncthreads();
+
+    const uint64_t T_k     = s_top_sub[k - 1];
+    const uint32_t T_o     = (uint32_t) (T_k >> 32);
+    const float    T_f     = top_k_ordered_to_float(T_o);
+    const bool     use_flt = !isnan(T_f);
+
+    uint64_t my_val        = 0ULL;
+    bool     used_fallback = false;
+    int      w_hits        = 0;
+
+    if (warp < k - 1) {
+        const uint64_t my_smax = s_top_sub[warp];
+        if (my_smax != 0ULL) {
+            uint64_t cur_thr   = T_k;
+            uint32_t cur_thr_o = T_o;
+            float    cur_thr_f = T_f;
+            bool     cur_flt   = use_flt;
+            int      nbuf      = 0;
+
+            auto emit = [&](const bool valid, const float fv, const int col) {
+                const bool maybe = valid && (cur_flt ? !(fv < cur_thr_f) : (top_k_float_to_ordered(fv) >= cur_thr_o));
+                if (!__any_sync(0xffffffff, maybe)) {
+                    return;
+                }
+                uint64_t p    = 0ULL;
+                bool     pass = false;
+                if (maybe) {
+                    p    = top_k_pack_ord(top_k_float_to_ordered(fv), col);
+                    pass = (p > cur_thr) && (p != my_smax);
+                }
+                const uint32_t mask = __ballot_sync(0xffffffff, pass);
+                if (!mask) {
+                    return;
+                }
+                const int cnt = __popc(mask);
+                const int off = __popc(mask & lane_lt);
+                if (!used_fallback) {
+                    if (w_hits + cnt <= k) {
+                        if (pass) {
+                            s_wbuf[warp][w_hits + off] = p;
+                        }
+                        w_hits += cnt;
+                        int bp = 0;
+                        if (lane == 0) {
+                            bp = atomicAdd(&s_tot, cnt);
+                        }
+                        bp = __shfl_sync(0xffffffff, bp, 0);
+                        if (pass && bp + off < 32) {
+                            s_flat[bp + off] = p;
+                        }
+                        return;
+                    }
+                    used_fallback = true;
+                    if (lane == 0) {
+                        atomicAdd(&s_tot, 64);
+                    }
+                    __syncwarp();
+                    my_val = (lane == 0) ? my_smax : 0ULL;
+                    warp_topk_merge(my_val, lane < w_hits ? s_wbuf[warp][lane] : 0ULL, k, lane);
+                    warp_topk_merge(my_val, pass ? p : 0ULL, k, lane);
+                    cur_thr   = __shfl_sync(0xffffffff, my_val, k - 1);
+                    cur_thr_o = (uint32_t) (cur_thr >> 32);
+                    cur_thr_f = top_k_ordered_to_float(cur_thr_o);
+                    cur_flt   = !isnan(cur_thr_f);
+                    nbuf      = 0;
+                    return;
+                }
+                if (nbuf + cnt <= 32) {
+                    if (pass) {
+                        s_wbuf[warp][nbuf + off] = p;
+                    }
+                    nbuf += cnt;
+                    if (nbuf == 32) {
+                        __syncwarp();
+                        warp_topk_merge_uncond(my_val, s_wbuf[warp][lane], lane);
+                        cur_thr   = __shfl_sync(0xffffffff, my_val, k - 1);
+                        cur_thr_o = (uint32_t) (cur_thr >> 32);
+                        cur_thr_f = top_k_ordered_to_float(cur_thr_o);
+                        cur_flt   = !isnan(cur_thr_f);
+                        nbuf      = 0;
+                    }
+                } else {
+                    const int rem = 32 - nbuf;
+                    if (pass && off < rem) {
+                        s_wbuf[warp][nbuf + off] = p;
+                    }
+                    __syncwarp();
+                    warp_topk_merge_uncond(my_val, s_wbuf[warp][lane], lane);
+                    cur_thr   = __shfl_sync(0xffffffff, my_val, k - 1);
+                    cur_thr_o = (uint32_t) (cur_thr >> 32);
+                    cur_thr_f = top_k_ordered_to_float(cur_thr_o);
+                    cur_flt   = !isnan(cur_thr_f);
+                    if (pass && off >= rem) {
+                        s_wbuf[warp][off - rem] = p;
+                    }
+                    nbuf = cnt - rem;
+                }
+            };
+
+            const int sub         = ((uint32_t) (~my_smax) >> 5) & (n_sub - 1);
+            const int n_chunks    = (ncols + 31) >> 5;
+            const int full_chunks = ncols >> 5;
+            const int l8          = lane & 7;
+            const int g4          = lane >> 3;
+            if (aligned4) {
+                for (int ch_base = sub; ch_base < full_chunks; ch_base += 4 * n_sub) {
+                    const int    ch   = ch_base + g4 * n_sub;
+                    const bool   ok   = ch < full_chunks;
+                    const int    c0   = (ch << 5) + (l8 << 2);
+                    const float4 v4   = ok ? *(const float4 *) (row_src + c0) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                    const bool   any4 = cur_flt
+                        ? (ok && (!(v4.x < cur_thr_f) || !(v4.y < cur_thr_f) || !(v4.z < cur_thr_f) || !(v4.w < cur_thr_f)))
+                        : (ok && (max(max(top_k_float_to_ordered(v4.x), top_k_float_to_ordered(v4.y)),
+                                      max(top_k_float_to_ordered(v4.z), top_k_float_to_ordered(v4.w))) >= cur_thr_o));
+                    if (__any_sync(0xffffffff, any4)) {
+                        emit(ok, v4.x, c0 + 0);
+                        emit(ok, v4.y, c0 + 1);
+                        emit(ok, v4.z, c0 + 2);
+                        emit(ok, v4.w, c0 + 3);
+                    }
+                }
+                if (full_chunks < n_chunks && (full_chunks & (n_sub - 1)) == sub) {
+                    const int  col = (full_chunks << 5) + lane;
+                    const bool ok  = col < ncols;
+                    emit(ok, ok ? row_src[col] : 0.0f, col);
+                }
+            } else {
+                for (int ch = sub; ch < n_chunks; ch += n_sub) {
+                    const int  col = (ch << 5) + lane;
+                    const bool ok  = col < ncols;
+                    emit(ok, ok ? row_src[col] : 0.0f, col);
+                }
+            }
+            if (used_fallback && nbuf > 0) {
+                __syncwarp();
+                warp_topk_merge_uncond(my_val, lane < nbuf ? s_wbuf[warp][lane] : 0ULL, lane);
+            }
+        }
+    }
+    __syncthreads();
+
+    const int tot = s_tot;
+    if (tot <= 32) {
+        if (warp == 0) {
+            if (tot == k) {
+                if (lane < k) {
+                    rows.dst_row(row)[lane] = (int) (~(uint32_t) s_flat[lane]);
+                }
+            } else {
+                uint64_t v = lane < tot ? s_flat[lane] : 0ULL;
+                warp_sort_desc(v, lane);
+                if (lane < k) {
+                    rows.dst_row(row)[lane] = (int) (~(uint32_t) v);
+                }
+            }
+        }
+        return;
+    }
+
+    if (warp < k && !used_fallback) {
+        my_val = (lane == 0) ? s_top_sub[warp] : 0ULL;
+        if (w_hits > 0) {
+            warp_topk_merge(my_val, lane < w_hits ? s_wbuf[warp][lane] : 0ULL, k, lane);
+        }
+    } else if (warp >= k) {
+        my_val = 0ULL;
+    }
+    if (lane >= k) {
+        my_val = 0ULL;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int stride = 1; stride < NWARPS; stride <<= 1) {
+        if ((warp & (2 * stride - 1)) == stride) {
+            s_wbuf[warp][lane] = my_val;
+        }
+        __syncthreads();
+        if ((warp & (2 * stride - 1)) == 0) {
+            warp_topk_merge_sorted(my_val, s_wbuf[warp + stride], k, lane);
+        }
+        __syncthreads();
+    }
+    if (warp == 0 && lane < k) {
+        rows.dst_row(row)[lane] = (int) (~(uint32_t) my_val);
     }
 }
 
@@ -420,19 +640,26 @@ template <typename rows_t>
 static void top_k_small_warp_cuda(
         ggml_cuda_pool & pool,
         const rows_t & rows, int ncols, int64_t nrows, int k, cudaStream_t stream) {
-    constexpr int NWARPS = 8;
-    // about two blocks per SM: the seeded merges stay cheap however few columns a warp sees
-    const int64_t fill_sms = (2 * ggml_cuda_info().devices[ggml_cuda_get_device()].nsm + nrows - 1) / nrows;
-    const int blocks_per_row = (int) std::max<int64_t>(1, std::min<int64_t>((ncols + 1023) / 1024, std::max<int64_t>(32, fill_sms)));
-    const int n_cand = blocks_per_row * k;
+    constexpr int NWARPS1 = 4;
+    const int n_chunks = (ncols + 31) >> 5;
+    int n_sub = 32;
+    while (n_sub * 2 <= 512 && n_sub * 2 <= n_chunks) {
+        n_sub *= 2;
+    }
+    const int blocks_per_row = (n_sub + 4 * NWARPS1 - 1) / (4 * NWARPS1);
 
-    ggml_cuda_pool_alloc<uint64_t> tmp_packed(pool, (size_t) nrows * n_cand);
+    ggml_cuda_pool_alloc<uint64_t> tmp_packed(pool, (size_t) nrows * n_sub);
 
     const dim3 grid1(blocks_per_row, (unsigned int) nrows, 1);
-    ggml_cuda_kernel_launch(top_k_small_stage1<NWARPS, rows_t>, {grid1, dim3(NWARPS * 32), 0, stream},
-        rows, tmp_packed.get(), ncols, k, blocks_per_row);
-    ggml_cuda_kernel_launch(top_k_small_stage2<NWARPS, rows_t>, {dim3((unsigned int) nrows), dim3(NWARPS * 32), 0, stream},
-        (const uint64_t *) tmp_packed.get(), rows, n_cand, k);
+    ggml_cuda_kernel_launch(top_k_small_stage1<NWARPS1, rows_t>, {grid1, dim3(NWARPS1 * 32), 0, stream},
+        rows, tmp_packed.get(), ncols, n_sub);
+    if (k <= 16) {
+        ggml_cuda_kernel_launch(top_k_small_stage2<16, rows_t>, {dim3((unsigned int) nrows), dim3(16 * 32), 0, stream},
+            (const uint64_t *) tmp_packed.get(), rows, ncols, k, n_sub);
+    } else {
+        ggml_cuda_kernel_launch(top_k_small_stage2<32, rows_t>, {dim3((unsigned int) nrows), dim3(32 * 32), 0, stream},
+            (const uint64_t *) tmp_packed.get(), rows, ncols, k, n_sub);
+    }
 }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
