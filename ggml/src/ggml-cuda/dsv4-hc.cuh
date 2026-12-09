@@ -21,4 +21,5 @@ struct hc_mix_prefetch {
 
 bool ggml_cuda_hc_mix_supported(int device, int64_t n_embd, int64_t hc, int64_t n_lo, int64_t n_tokens);
 void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
-        const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre, const hc_mix_prefetch & pf = {});
+        const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre,
+        const hc_mix_prefetch & pf = {}, void * q8 = nullptr, int q8_layout = -1);

@@ -2,6 +2,7 @@
 #include "common-launch.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
+#include "quantize.cuh"
 #include "unary.cuh"
 #include "vecdotq.cuh"
 
@@ -631,11 +632,11 @@ static __device__ __forceinline__ void hc_mix_prefetch_l2(const hc_mix_prefetch 
 #endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
 }
 
-template <int nt>
+template <int nt, bool write_q8>
 static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix_up_f32(
         const float * x, const float * w_norm, const float * rstd, const float * lo_act, const char * w_up, float * dst,
         const int64_t sx1, const int64_t sx2, const int64_t sw1, const int64_t nb_up, const int64_t sd1, const float scale,
-        const hc_mix_prefetch pf) {
+        const hc_mix_prefetch pf, void * q8, const int q8_layout) {
     constexpr int n_embd = HC_MIX_N_EMBD;
     constexpr int n_lo   = HC_MIX_N_LO;
     constexpr int E      = HC_MIX_UP_E;
@@ -647,9 +648,13 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix
     constexpr int nlv    = (nl4 + nthr - 1)/nthr;
     static_assert(rpw*nt <= WARP_SIZE, "one reduced value per lane");
     static_assert(E*nt <= nthr, "one thread per output");
+    static_assert(DSV4_HC*E == QK8_1, "cluster of 4 CTAs covers one QK8_1 sub-block");
+    static_assert(n_embd % QK_K == 0 && n_embd % MATRIX_ROW_PADDING == 0, "n_embd aligned for q8_1");
+    static_assert(HC_MIX_MAX_TOKENS == MMQ_FEW_NCOLS, "single MMQ_FEW column group");
 
     __shared__ float4 ls[nl4];
     __shared__ float gs[nrows*nt];
+    __shared__ __align__(16) float q8s[write_q8 ? nt : 1][write_q8 ? QK8_1 : 1];
 
     const int warp = threadIdx.x / WARP_SIZE;
     const int lane = threadIdx.x % WARP_SIZE;
@@ -734,10 +739,48 @@ static __global__ void __launch_bounds__(HC_MIX_NWARPS*WARP_SIZE, 1) dsv4_hc_mix
         for (int s = 0; s < DSV4_HC; ++s) {
             sum += xr[s] * (1.0f / (1.0f + expf(-gs[(s*E + el)*nt + to])));
         }
-        dst[e0 + el + to*sd1] = scale*sum;
+        const float val = scale*sum;
+        dst[e0 + el + to*sd1] = val;
+        if constexpr (write_q8) {
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+            const cooperative_groups::cluster_group cluster = cooperative_groups::this_cluster();
+            const unsigned int rank = cluster.block_rank();
+            cluster.map_shared_rank(&q8s[0][0], 0)[to*QK8_1 + rank*E + el] = val;
+#endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+        }
     }
     if (threadIdx.x == 0) {
         hc_mix_prefetch_l2(pf);
+    }
+
+    if constexpr (write_q8) {
+#if !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+        const cooperative_groups::cluster_group cluster = cooperative_groups::this_cluster();
+        const unsigned int rank = cluster.block_rank();
+        cluster.sync();
+        if (rank == 0) {
+            if (q8_layout == GGML_CUDA_Q8_1_MMVQ) {
+                if (warp < nt) {
+                    quantize_q8_1_store(q8s[warp][lane], (block_q8_1 *) q8 + warp*(n_embd/QK8_1) + e0/QK8_1, lane);
+                }
+            } else if (threadIdx.x < 8*MMQ_FEW_NCOLS) {
+                const int    col = threadIdx.x / 8;
+                const int    k4  = threadIdx.x % 8;
+                const float4 xi  = col < nt ? *(const float4 *) &q8s[col][4*k4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                int4 *       yg  = (int4 *) q8 + (e0/QK_K)*MMQ_FEW_Q8_1_INT4;
+                if (q8_layout == GGML_CUDA_Q8_1_MMQ_FEW_DS4) {
+                    quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_DS4, false>(xi, yg, e0 % QK_K + 4*k4, col);
+                } else {
+                    quantize_mmq_few_store<MMQ_Q8_1_DS_LAYOUT_D4, false>(xi, yg, e0 % QK_K + 4*k4, col);
+                }
+            }
+        }
+#else
+        GGML_UNUSED_VARS(q8, q8_layout);
+        NO_DEVICE_CODE;
+#endif // !defined(GGML_USE_HIP) && __CUDA_ARCH__ >= GGML_CUDA_CC_HOPPER
+    } else {
+        GGML_UNUSED_VARS(q8, q8_layout, q8s);
     }
 }
 
@@ -759,7 +802,7 @@ static void hc_mix_launch(ggml_backend_cuda_context & ctx, const float * x, cons
         float * rstd, float * lo_inject, float * lo_act, float * dst,
         const int64_t sx1, const int64_t sx2, const int64_t sw1, const int n_rows, const int n_lo, const int64_t nb_down, const int64_t nb_up,
         const int64_t sl1, const int64_t sd1, const float eps, const float scale, const float bias, const float pre_scale,
-        const hc_mix_prefetch & pf) {
+        const hc_mix_prefetch & pf, void * q8, const int q8_layout) {
     const cudaStream_t stream = ctx.stream();
 
     auto kdown = dsv4_hc_mix_down_f32<nt>;
@@ -789,16 +832,43 @@ static void hc_mix_launch(ggml_backend_cuda_context & ctx, const float * x, cons
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, kdown, x, w_norm, w_down, rstd, lo_inject, lo_act,
             sx1, sx2, sw1, n_rows, n_lo, nb_down, sl1, eps, scale, bias));
 
-    const ggml_cuda_kernel_launch_params params(dim3(HC_MIX_N_EMBD/HC_MIX_UP_E, 1, 1), dim3(HC_MIX_NWARPS*WARP_SIZE, 1, 1), 0, stream);
-    ggml_cuda_kernel_launch(dsv4_hc_mix_up_f32<nt>, params, x, w_norm, (const float *) rstd, (const float *) lo_act, w_up, dst,
-            sx1, sx2, sw1, nb_up, sd1, pre_scale, pf);
+    if (q8 != nullptr) {
+        auto kup = dsv4_hc_mix_up_f32<nt, true>;
+        cudaLaunchAttribute up_attrs[2] = {};
+        up_attrs[0].id               = cudaLaunchAttributeClusterDimension;
+        up_attrs[0].val.clusterDim.x = DSV4_HC;
+        up_attrs[0].val.clusterDim.y = 1;
+        up_attrs[0].val.clusterDim.z = 1;
+        unsigned int up_nattrs = 1;
+#if defined(GGML_CUDA_USE_PDL)
+        if (ggml_cuda_kernel_can_use_pdl(reinterpret_cast<const void *>(kup))) {
+            up_attrs[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            up_attrs[1].val.programmaticStreamSerializationAllowed = 1;
+            up_nattrs = 2;
+        }
+#endif // defined(GGML_CUDA_USE_PDL)
+        cudaLaunchConfig_t up_cfg = {};
+        up_cfg.gridDim          = dim3(HC_MIX_N_EMBD/HC_MIX_UP_E, 1, 1);
+        up_cfg.blockDim         = dim3(HC_MIX_NWARPS*WARP_SIZE, 1, 1);
+        up_cfg.dynamicSmemBytes = 0;
+        up_cfg.stream           = stream;
+        up_cfg.attrs            = up_attrs;
+        up_cfg.numAttrs         = up_nattrs;
+        CUDA_CHECK(cudaLaunchKernelEx(&up_cfg, kup, x, w_norm, (const float *) rstd, (const float *) lo_act, w_up, dst,
+                sx1, sx2, sw1, nb_up, sd1, pre_scale, pf, q8, q8_layout));
+    } else {
+        const ggml_cuda_kernel_launch_params params(dim3(HC_MIX_N_EMBD/HC_MIX_UP_E, 1, 1), dim3(HC_MIX_NWARPS*WARP_SIZE, 1, 1), 0, stream);
+        ggml_cuda_kernel_launch(dsv4_hc_mix_up_f32<nt, false>, params, x, w_norm, (const float *) rstd, (const float *) lo_act, w_up, dst,
+                sx1, sx2, sw1, nb_up, sd1, pre_scale, pf, (void *) nullptr, -1);
+    }
 }
 #endif // !defined(GGML_USE_HIP)
 
 void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor * rms, const ggml_tensor * mul,
-        const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre, const hc_mix_prefetch & pf) {
+        const ggml_tensor * mm_down, ggml_tensor * scale, const ggml_tensor * mm_up, ggml_tensor * pre,
+        const hc_mix_prefetch & pf, void * q8, const int q8_layout) {
 #if defined(GGML_USE_HIP)
-    GGML_UNUSED_VARS(ctx, rms, mul, mm_down, scale, mm_up, pre, pf);
+    GGML_UNUSED_VARS(ctx, rms, mul, mm_down, scale, mm_up, pre, pf, q8, q8_layout);
     GGML_ABORT("hc mix fusion needs clusters");
 #else
     const ggml_tensor * x      = rms->src[0];
@@ -827,7 +897,7 @@ void ggml_cuda_op_dsv4_hc_mix(ggml_backend_cuda_context & ctx, const ggml_tensor
 #define HC_MIX_CASE(n) \
     case n: hc_mix_launch<n>(ctx, (const float *) x->data, (const float *) w_norm->data, (const char *) w_down->data, (const char *) w_up->data, \
             rstd.get(), (float *) scale->data, lo.get(), (float *) pre->data, sx1, sx2, sw1, n_rows, n_lo, w_down->nb[1], w_up->nb[1], \
-            sl1, sd1, eps, sc, bias, pre_scale, pf); break;
+            sl1, sd1, eps, sc, bias, pre_scale, pf, q8, q8_layout); break;
 
     switch (nt) {
         HC_MIX_CASE(1)

@@ -2215,8 +2215,30 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_
         return 0;
     }
 
-    ggml_tensor ** nd = cgraph->nodes + i;
-    ggml_cuda_op_dsv4_hc_mix(*cuda_ctx, nd[0], nd[1], nd[4], nd[5], nd[8], nd[10], ggml_cuda_hc_mix_find_prefetch(cgraph, i + n));
+    ggml_tensor ** nd  = cgraph->nodes + i;
+    ggml_tensor *  pre = nd[10];
+    int    q8_layout = -1;
+    void * q8        = nullptr;
+    if (pre->ne[2] == 1 && pre->ne[3] == 1) {
+        // Cluster q8_1 prefill only pays off when a quantized MUL_MAT immediately follows on the
+        // critical path; when F32/BF16 router or indexer runs first, cluster launch slows up.
+        int next = i + n;
+        while (next < cgraph->n_nodes && ggml_cuda_is_view_or_noop(cgraph->nodes[next])) {
+            ++next;
+        }
+        if (next < cgraph->n_nodes) {
+            const ggml_tensor * mm = cgraph->nodes[next];
+            if (mm->op == GGML_OP_MUL_MAT && mm->src[1] != nullptr && mm->src[1]->data == pre->data &&
+                    ggml_is_quantized(mm->src[0]->type)) {
+                q8 = ggml_cuda_q8_1_prefill(*cuda_ctx, cgraph, next, pre,
+                    ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMQ_FEW_D4) |
+                    ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMQ_FEW_DS4) |
+                    ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMVQ), &q8_layout);
+            }
+        }
+    }
+    ggml_cuda_op_dsv4_hc_mix(*cuda_ctx, nd[0], nd[1], nd[4], nd[5], nd[8], pre,
+        ggml_cuda_hc_mix_find_prefetch(cgraph, i + n), q8, q8_layout);
     return n - 1;
 }
 
