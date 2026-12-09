@@ -1594,3 +1594,70 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 bool ggml_cuda_flash_attn_ext_supported(int device, const ggml_tensor * dst) {
     return ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_NONE;
 }
+
+bool ggml_cuda_flash_attn_ext_get_sparse_params(const int device, const ggml_tensor * dst, int32_t * ncols1_out, int32_t * n_kv_max_out) {
+#ifdef GGML_USE_MUSA
+    GGML_UNUSED_VARS(device, dst, ncols1_out, n_kv_max_out);
+    return false;
+#else
+    if (dst->op != GGML_OP_FLASH_ATTN_EXT || ggml_cuda_get_best_fattn_kernel(device, dst) != BEST_FATTN_KERNEL_MMA_F16) {
+        return false;
+    }
+    const int cc = ggml_cuda_info().devices[device].cc;
+    const ggml_tensor * Q = dst->src[0];
+    const ggml_tensor * K = dst->src[1];
+    const ggml_tensor * V = dst->src[2];
+    const int DKQ = (int) Q->ne[0];
+    const int DV  = (int) V->ne[0];
+
+    int ncols2 = 0;
+    if (DKQ == 576 && DV == 512) {
+        const int gqa_ratio = (int) (Q->ne[2] / K->ne[2]);
+        if ((amd_mfma_available(cc) && ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, 16)) ||
+                (gqa_ratio != 20 && gqa_ratio % 16 == 0)) {
+            ncols2 = 16;
+        } else {
+            return false;
+        }
+    } else if ((DKQ == 256 && DV == 256) || (DKQ == 512 && DV == 512)) {
+        ncols2 = ggml_cuda_flash_attn_ext_mma_f16_get_ncols2(cc, dst);
+    } else {
+        return false;
+    }
+
+    int ncols1 = 0;
+    if (ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 1, ncols2)) {
+        const bool has_wide_sparse = ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, 64/ncols2, ncols2);
+        const bool wide_dense_only = GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING &&
+            ggml_cuda_fattn_sparse_qkv_enabled() && ggml_cuda_fattn_sparse_qkv_types(dst);
+        if (!(has_wide_sparse && Q->ne[1] > 32/ncols2 && !wide_dense_only) &&
+                ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, 1, ncols2)) {
+            ncols1 = 1;
+        }
+    }
+    if (ncols1 == 0) {
+        if (ncols2 <= 8 && turing_mma_available(cc) && Q->ne[1] <= 8/ncols2) {
+            ncols1 = 8/ncols2;
+        } else if (ncols2 <= 16 && Q->ne[1] <= 16/ncols2) {
+            ncols1 = 16/ncols2;
+        } else if (Q->ne[1] <= 32/ncols2 || (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_TURING) ||
+                (GGML_CUDA_CC_IS_AMD(cc) && DKQ > 256)) {
+            ncols1 = 32/ncols2;
+        } else {
+            ncols1 = 64/ncols2;
+        }
+        if (!ggml_cuda_flash_attn_ext_mma_f16_may_use_sparse(DKQ, DV, ncols1, ncols2) ||
+                !ggml_cuda_flash_attn_ext_mma_f16_shall_use_sparse(cc, dst, ncols1, ncols2)) {
+            return false;
+        }
+    }
+
+    const int32_t n_kv_max_query = ggml_get_op_params_i32(dst, 4);
+    if (n_kv_max_query <= 0) {
+        return false;
+    }
+    *ncols1_out   = ncols1;
+    *n_kv_max_out = (int32_t) std::min<int64_t>(K->ne[1], int64_t(ncols1) * n_kv_max_query);
+    return true;
+#endif
+}

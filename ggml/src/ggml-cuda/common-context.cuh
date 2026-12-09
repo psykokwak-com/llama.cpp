@@ -323,6 +323,87 @@ struct ggml_cuda_q8_1_registry {
     }
 };
 
+struct ggml_cuda_sparse_mask_cache {
+    struct entry {
+        const void * data;
+        size_t       nbytes;
+        int32_t      ne30;
+        int32_t      n_queries;
+        int32_t      ncols1;
+        int32_t      n_kv_max;
+        int32_t      n_seq;
+        int32_t *    indices;
+        int32_t *    counts;
+        bool         pending;
+    };
+
+    bool               enabled = false;
+    std::vector<entry> entries;
+
+    void reset() {
+        entries.clear();
+    }
+
+    int32_t * add(ggml_cuda_q8_1_registry & reg, const ggml_tensor * mask, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, int32_t n_seq, int32_t ** counts_out) {
+        const size_t n_lists = size_t((n_queries + ncols1 - 1) / ncols1) * size_t(n_seq);
+        const size_t n_ints  = size_t(n_kv_max) * n_lists + n_lists;
+        int32_t * p = (int32_t *) reg.alloc(n_ints * sizeof(int32_t));
+        if (p == nullptr) {
+            return nullptr;
+        }
+        int32_t * counts = p + size_t(n_kv_max) * n_lists;
+        entry e;
+        e.data      = mask->data;
+        e.nbytes    = ggml_nbytes(mask);
+        e.ne30      = (int32_t) mask->ne[0];
+        e.n_queries = n_queries;
+        e.ncols1    = ncols1;
+        e.n_kv_max  = n_kv_max;
+        e.n_seq     = n_seq;
+        e.indices   = p;
+        e.counts    = counts;
+        e.pending   = true;
+        entries.push_back(e);
+        *counts_out = counts;
+        return p;
+    }
+
+    int32_t * find(const ggml_tensor * mask, int32_t n_queries, int32_t ncols1, int32_t n_kv_max, int32_t ** counts_out) const {
+        for (const entry & e : entries) {
+            if (e.data == mask->data && e.ne30 == (int32_t) mask->ne[0] && e.n_queries == n_queries &&
+                    e.ncols1 == ncols1 && e.n_kv_max == n_kv_max && e.n_seq == (int32_t) mask->ne[3]) {
+                *counts_out = e.counts;
+                return e.indices;
+            }
+        }
+        return nullptr;
+    }
+
+    void invalidate_if_written(const ggml_tensor * node) {
+        if (entries.empty() || !node->data) {
+            return;
+        }
+        const char * nlo = (const char *) node->data;
+        const char * nhi = nlo + ggml_nbytes(node);
+        for (size_t k = 0; k < entries.size();) {
+            const entry & e = entries[k];
+            const char * lo = (const char *) e.data;
+            const char * hi = lo + e.nbytes;
+            if (!e.pending && nlo < hi && lo < nhi) {
+                entries.erase(entries.begin() + k);
+            } else {
+                ++k;
+            }
+        }
+    }
+
+    void commit() {
+        for (entry & e : entries) {
+            e.pending = false;
+        }
+    }
+};
+
 struct ggml_cuda_moe_router_state;
 
 struct ggml_cuda_deferred_reduction {
@@ -446,12 +527,14 @@ struct ggml_backend_cuda_context {
     }
 
     ggml_cuda_q8_1_registry q8_1_registry;
+    ggml_cuda_sparse_mask_cache sparse_mask_cache;
 
     void src1_cache_invalidate_if_written(const ggml_tensor * node) {
         for (ggml_cuda_src1_cache & c : src1_caches) {
             c.invalidate_if_written(node);
         }
         q8_1_registry.invalidate_if_written(node);
+        sparse_mask_cache.invalidate_if_written(node);
     }
 
     void src1_cache_release() {

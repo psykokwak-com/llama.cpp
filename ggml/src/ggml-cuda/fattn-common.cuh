@@ -876,7 +876,8 @@ void launch_fattn(
     // sparse: a query tile of ncols1 queries shares one index list, the union of the queries' visible columns
     int32_t n_kv_max = 0;
     size_t  n_lists  = 0;
-    int32_t * sparse_counts_ptr = nullptr;
+    int32_t * sparse_indices_ptr = nullptr;
+    int32_t * sparse_counts_ptr  = nullptr;
     if (use_sparse) {
         GGML_ASSERT(mask != nullptr);
         const int32_t n_kv_max_query = ggml_get_op_params_i32(KQV, 4);
@@ -885,17 +886,23 @@ void launch_fattn(
 
         n_lists = size_t((Q->ne[1] + ncols1 - 1) / ncols1) * mask->ne[3];
 
-        const size_t n_chunk_scratch = mask->ne[0] >= 4096 ? size_t(FATTN_COMPACT_MASK_MAX_CHUNKS) * n_lists : 0;
-        KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + n_chunk_scratch);
-        int32_t * counts_ptr       = KV_max.ptr + size_t(n_kv_max)*n_lists;
-        int32_t * chunk_counts_ptr = n_chunk_scratch > 0 ? counts_ptr + n_lists : nullptr;
-        sparse_counts_ptr          = counts_ptr;
-        ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, counts_ptr, chunk_counts_ptr, Q->ne[1], ncols1, n_kv_max, main_stream);
+        sparse_indices_ptr = ctx.sparse_mask_cache.enabled
+            ? ctx.sparse_mask_cache.find(mask, Q->ne[1], ncols1, n_kv_max, &sparse_counts_ptr)
+            : nullptr;
+        if (sparse_indices_ptr == nullptr) {
+            const size_t n_chunk_scratch = mask->ne[0] >= 4096 ? size_t(FATTN_COMPACT_MASK_MAX_CHUNKS) * n_lists : 0;
+            KV_max.alloc(size_t(n_kv_max)*n_lists + n_lists + n_chunk_scratch);
+            int32_t * counts_ptr       = KV_max.ptr + size_t(n_kv_max)*n_lists;
+            int32_t * chunk_counts_ptr = n_chunk_scratch > 0 ? counts_ptr + n_lists : nullptr;
+            sparse_indices_ptr         = KV_max.ptr;
+            sparse_counts_ptr          = counts_ptr;
+            ggml_cuda_flash_attn_ext_compact_mask(mask, KV_max.ptr, counts_ptr, chunk_counts_ptr, Q->ne[1], ncols1, n_kv_max, main_stream);
+        }
     }
 
     // the kernel reads only the rows listed by kv_rows or by the sparse indices, and row 0 for the padding
     const bool sparse_rows_ok = use_sparse && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_fattn_sparse_qkv_enabled();
-    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : sparse_rows_ok ? KV_max.ptr : nullptr;
+    const int32_t * rows   = kv_rows ? (const int32_t *) kv_rows->data : sparse_rows_ok ? sparse_indices_ptr : nullptr;
     const int64_t   n_rows = kv_rows ? ggml_nelements(kv_rows) : sparse_rows_ok ? int64_t(n_kv_max)*int64_t(n_lists) : 0;
 
     bool kv_rows_done = false;
@@ -1170,7 +1177,7 @@ void launch_fattn(
         (const char *) V_data,
         mask ? ((const half *) mask->data) : nullptr,
         sinks ? ((const float *) sinks->data) : nullptr,
-        KV_max.ptr,
+        use_sparse ? sparse_indices_ptr : KV_max.ptr,
         kv_rows ? (const int *) kv_rows->data : nullptr,
         !stream_k && parallel_blocks > 1 ? dst_tmp.ptr : (float *) KQV->data, dst_tmp_meta.ptr,
         scale, max_bias, m0, m1_arg, n_head_log2, logit_softcap,

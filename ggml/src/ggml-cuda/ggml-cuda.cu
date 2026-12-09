@@ -3573,9 +3573,12 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             static const bool src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_REUSE");
             static const bool branch_src1_cache_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_BRANCH_Q8_1_REUSE");
             static const bool q8_1_prefill_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_Q8_1_PREFILL");
+            static const bool sparse_mask_fuse_disabled = ggml_cuda_env_flag("GGML_CUDA_DISABLE_SPARSE_MASK_FUSE");
             cuda_ctx->src1_cache_release();
             cuda_ctx->q8_1_registry.reset();
             cuda_ctx->q8_1_registry.enabled = !src1_cache_disabled && !q8_1_prefill_disabled;
+            cuda_ctx->sparse_mask_cache.reset();
+            cuda_ctx->sparse_mask_cache.enabled = !sparse_mask_fuse_disabled;
             ggml_cuda_moe_router_reset(*cuda_ctx);
             cuda_ctx->hoisted_nodes.clear();
             cuda_ctx->deferred_reduction = {};
@@ -3696,6 +3699,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     }
                 }
                 cuda_ctx->q8_1_registry.commit();
+                cuda_ctx->sparse_mask_cache.commit();
 
                 // only the first node of a fused group can join
                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
@@ -3740,6 +3744,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 cuda_ctx->q8_1_registry.cgraph = nullptr;
                 cuda_ctx->src1_cache_invalidate_if_written(node);
                 cuda_ctx->q8_1_registry.commit();
+                cuda_ctx->sparse_mask_cache.commit();
                 ggml_cuda_moe_router_invalidate(*cuda_ctx, node);
                 if (!ok) {
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
@@ -3763,6 +3768,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
             }
             cuda_ctx->src1_cache_release();
             cuda_ctx->q8_1_registry.reset();
+            cuda_ctx->sparse_mask_cache.reset();
 
             ggml_cuda_internal_async_join(*cuda_ctx, nullptr);
         }
