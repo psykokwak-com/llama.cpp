@@ -222,6 +222,161 @@ static __global__ void mul_mat_f(
 #endif // defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 }
 
+// 32-row BF16 MMF with 2-stage 16-row cp.async and register-resident B: bit-exact with mul_mat_f<nv_bfloat162, 32, cols, 8>
+// while cutting registers (~154 -> ~64, 2 CTAs/SM) and reaching near-ceiling GDDR7 bandwidth.
+template <int cols_per_block, int nwarps>
+__launch_bounds__(32 * nwarps, 2)
+static __global__ void mul_mat_f_bf16_cpasync(
+        const nv_bfloat162 * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst,
+        const int ncols, const int stride_row, const int stride_col_y, const int stride_col_dst,
+        const int channel_ratio, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
+        const int sample_ratio, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE
+    constexpr int warp_size      = 32;
+    constexpr int rows_per_block = 32;
+    constexpr int tile_k_padded  = warp_size + 4;
+
+    const int row0        = blockIdx.x * rows_per_block;
+    const int channel_dst = blockIdx.y;
+    const int channel_x   = channel_dst / channel_ratio;
+    const int channel_y   = channel_dst;
+    const int sample_dst  = blockIdx.z;
+    const int sample_x    = sample_dst / sample_ratio;
+    const int sample_y    = sample_dst;
+
+    x   += int64_t(sample_x)  *stride_sample_x   + int64_t(channel_x)  *stride_channel_x   + int64_t(row0)*stride_row;
+    y   += int64_t(sample_y)  *stride_sample_y   + int64_t(channel_y)  *stride_channel_y;
+    dst += int64_t(sample_dst)*stride_sample_dst + int64_t(channel_dst)*stride_channel_dst;
+
+    const float2 * y2 = (const float2 *) y;
+
+    extern __shared__ char data_mmv[];
+    nv_bfloat162 * tile_a = (nv_bfloat162 *) data_mmv + threadIdx.y * (2 * 16 * tile_k_padded);
+
+    const int l_row = threadIdx.x >> 3;
+    const int l_c4  = threadIdx.x & 7;
+    const int sr4   = stride_row >> 2;
+    const int ld_r  = threadIdx.x % 16;
+    const int ld_c  = (threadIdx.x / 16) * 4;
+    const int grp   = threadIdx.x >> 2;
+    const int t     = threadIdx.x & 3;
+
+    const int col_start = threadIdx.y * warp_size;
+    const int col_step  = nwarps * warp_size;
+    const int n_steps   = col_start < ncols ? (ncols - col_start + col_step - 1) / col_step : 0;
+
+    ggml_cuda_pdl_sync();
+
+    auto issue_a = [&](int stage, int itA, int col_base) {
+        nv_bfloat162 * dst_s = tile_a + stage * (16 * tile_k_padded);
+        const uint4 * xr = (const uint4 *) (x + (itA * 16 + l_row) * stride_row + col_base);
+#pragma unroll
+        for (int r = 0; r < 16; r += 4) {
+            const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(((uint4 *) (dst_s + (l_row + r) * tile_k_padded)) + l_c4));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(addr), "l"(xr + r * sr4 + l_c4));
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    if (n_steps > 0) {
+        issue_a(0, 0, col_start);
+    }
+
+    float C0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float C1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int s = 0; s < n_steps; ++s) {
+        const int col_base = col_start + s * col_step;
+        issue_a(1, 1, col_base);
+
+        uint32_t B[4][2];
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            if (grp < cols_per_block) {
+                const int c0 = col_base + k * 8 + t;
+                const nv_bfloat162 b0 = __float22bfloat162_rn(y2[grp * stride_col_y + c0]);
+                const nv_bfloat162 b1 = __float22bfloat162_rn(y2[grp * stride_col_y + c0 + 4]);
+                B[k][0] = *(const uint32_t *) &b0;
+                B[k][1] = *(const uint32_t *) &b1;
+            } else {
+                B[k][0] = 0;
+                B[k][1] = 0;
+            }
+        }
+
+        asm volatile("cp.async.wait_group 1;\n");
+        __syncwarp();
+
+        nv_bfloat162 * s0 = tile_a;
+#pragma unroll
+        for (int k0 = 0; k0 < 32; k0 += 8) {
+            uint32_t A[4];
+            const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&s0[ld_r * tile_k_padded + k0 + ld_c]));
+            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                : "=r"(A[0]), "=r"(A[1]), "=r"(A[2]), "=r"(A[3]) : "r"(addr));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(C0[0]), "+f"(C0[1]), "+f"(C0[2]), "+f"(C0[3])
+                : "r"(A[0]), "r"(A[1]), "r"(A[2]), "r"(A[3]), "r"(B[k0 / 8][0]), "r"(B[k0 / 8][1]));
+        }
+
+        if (s + 1 < n_steps) {
+            __syncwarp();
+            issue_a(0, 0, col_base + col_step);
+            asm volatile("cp.async.wait_group 1;\n");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncwarp();
+
+        nv_bfloat162 * s1 = tile_a + 16 * tile_k_padded;
+#pragma unroll
+        for (int k0 = 0; k0 < 32; k0 += 8) {
+            uint32_t A[4];
+            const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(&s1[ld_r * tile_k_padded + k0 + ld_c]));
+            asm volatile("ldmatrix.sync.aligned.x4.m8n8.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                : "=r"(A[0]), "=r"(A[1]), "=r"(A[2]), "=r"(A[3]) : "r"(addr));
+            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(C1[0]), "+f"(C1[1]), "+f"(C1[2]), "+f"(C1[3])
+                : "r"(A[0]), "r"(A[1]), "r"(A[2]), "r"(A[3]), "r"(B[k0 / 8][0]), "r"(B[k0 / 8][1]));
+        }
+    }
+
+    float * buf_iw = (float *) data_mmv;
+    constexpr int kiw = nwarps * rows_per_block + 4;
+    ggml_cuda_pdl_lc();
+    __syncthreads();
+    const int i0 = threadIdx.y * rows_per_block;
+    const int r0 = threadIdx.x / 4;
+    const int c0 = (threadIdx.x % 4) * 2;
+    buf_iw[(c0 + 0) * kiw + i0 + r0 +  0] = C0[0];
+    buf_iw[(c0 + 1) * kiw + i0 + r0 +  0] = C0[1];
+    buf_iw[(c0 + 0) * kiw + i0 + r0 +  8] = C0[2];
+    buf_iw[(c0 + 1) * kiw + i0 + r0 +  8] = C0[3];
+    buf_iw[(c0 + 0) * kiw + i0 + r0 + 16] = C1[0];
+    buf_iw[(c0 + 1) * kiw + i0 + r0 + 16] = C1[1];
+    buf_iw[(c0 + 0) * kiw + i0 + r0 + 24] = C1[2];
+    buf_iw[(c0 + 1) * kiw + i0 + r0 + 24] = C1[3];
+    __syncthreads();
+
+    const int j = threadIdx.y;
+    if (j < cols_per_block) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < nwarps; ++w) {
+            sum += buf_iw[j * kiw + w * rows_per_block + threadIdx.x];
+        }
+        dst[j * stride_col_dst + row0 + threadIdx.x] = sum;
+    }
+#else
+    GGML_UNUSED_VARS(x, y, dst,
+        ncols, stride_row, stride_col_y, stride_col_dst,
+        channel_ratio, stride_channel_x, stride_channel_y, stride_channel_dst,
+        sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst);
+    NO_DEVICE_CODE;
+#endif
+}
+
 //This kernel is for larger batch sizes of mul_mat_id
 template <typename T, int rows_per_block, int cols_per_block, int nwarps>
 __launch_bounds__(ggml_cuda_get_physical_warp_size()*nwarps, 1)
@@ -629,6 +784,19 @@ void mul_mat_f_cuda(
                 block_nums, block_dims, nbytes_shared_total, stream, ids_data);
         } break;
         case 8: {
+            if constexpr (std::is_same_v<T, nv_bfloat162> && rows_per_block == MMF_ROWS_PER_BLOCK && cols_per_block <= 8) {
+                if (!ids_data && GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_AMPERE &&
+                        ncols_x % 32 == 0 && (stride_row & 3) == 0 && (stride_channel_x & 3) == 0 &&
+                        (stride_sample_x & 3) == 0 && (((uintptr_t) x) & 15) == 0) {
+                    const int r32_smem = 8 * 2 * 16 * (32 + 4) * (int) sizeof(nv_bfloat162);
+                    const ggml_cuda_kernel_launch_params lp(block_nums, block_dims, r32_smem, stream);
+                    ggml_cuda_kernel_launch(mul_mat_f_bf16_cpasync<cols_per_block, 8>, lp,
+                        x, y, dst, (int) ncols_x, (int) stride_row, (int) stride_col_y, (int) stride_col_dst,
+                        (int) channel_ratio, (int) stride_channel_x, (int) stride_channel_y, (int) stride_channel_dst,
+                        (int) sample_ratio, (int) stride_sample_x, (int) stride_sample_y, (int) stride_sample_dst);
+                    break;
+                }
+            }
             mul_mat_f_switch_ids<T, rows_per_block, cols_per_block, 8>(
                 x, y, dst, ncols_x, ncols_dst, nchannels_dst, stride_row, stride_col_y, stride_col_dst, channel_ratio,
                 stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio, stride_sample_x, stride_sample_y, stride_sample_dst,

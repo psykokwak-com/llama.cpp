@@ -4163,16 +4163,27 @@ static void ggml_cuda_graph_find_branches(ggml_backend_cuda_context * cuda_ctx, 
 
         // a region with one long branch and only short ones gains little, and would hide the forks nested in its long branch
         std::vector<int> comp_size(n_comp, 0);
+        std::vector<char> comp_from_fork(n_comp, 0);
         for (int r = 0; r < nr; ++r) {
             if (comp[r] >= 0) {
                 comp_size[comp[r]]++;
+                if (reach[r + 1] != 0) {
+                    comp_from_fork[comp[r]] = 1;
+                }
             }
         }
-        std::sort(comp_size.begin(), comp_size.end(), std::greater<int>());
-        if (comp_size[1] < (gdn_join ? 1 : min_branch)) {
+        std::vector<int> fork_sizes;
+        for (int c = 0; c < n_comp; ++c) {
+            if (comp_from_fork[c]) {
+                fork_sizes.push_back(comp_size[c]);
+            }
+        }
+        std::sort(fork_sizes.begin(), fork_sizes.end(), std::greater<int>());
+        if (fork_sizes.size() < 2 || fork_sizes[1] < (gdn_join ? 1 : min_branch)) {
             if (debug) {
-                fprintf(stderr, "graph_opt: fork %d %s (%s) -> join %d %s: %d branches, sizes %d %d, skipped\n", f, fork->name, ggml_op_name(fork->op),
-                        join, join < n ? cgraph->nodes[join]->name : "<end>", n_comp, comp_size[0], comp_size[1]);
+                fprintf(stderr, "graph_opt: fork %d %s (%s) -> join %d %s: %d branches (%zu from fork), sizes %d %d, skipped\n", f, fork->name, ggml_op_name(fork->op),
+                        join, join < n ? cgraph->nodes[join]->name : "<end>", n_comp, fork_sizes.size(),
+                        fork_sizes.size() > 0 ? fork_sizes[0] : 0, fork_sizes.size() > 1 ? fork_sizes[1] : 0);
             }
             continue;
         }
