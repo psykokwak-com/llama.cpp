@@ -222,8 +222,6 @@ static __global__ void mul_mat_f(
 #endif // defined(VOLTA_MMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE) || defined(AMD_MFMA_AVAILABLE)
 }
 
-// 32-row BF16 MMF with 2-stage 16-row cp.async and register-resident B: bit-exact with mul_mat_f<nv_bfloat162, 32, cols, 8>
-// while cutting registers (~154 -> ~64, 2 CTAs/SM) and reaching near-ceiling GDDR7 bandwidth.
 template <int cols_per_block, int nwarps>
 __launch_bounds__(32 * nwarps, 2)
 static __global__ void mul_mat_f_bf16_cpasync(
