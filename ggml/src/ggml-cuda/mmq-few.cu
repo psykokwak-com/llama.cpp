@@ -75,8 +75,9 @@ static constexpr __host__ __device__ int mmq_few_nunits_stage(const ggml_type ty
 }
 
 // A third ring stage only makes Q6_K faster, the other types get slower on large matrices.
-static constexpr __host__ __device__ int mmq_few_nstages(const ggml_type type, const int ncl = 1) {
-    return ncl > 1 ? MMQ_FEW_NSTAGES_CLUSTER : type == GGML_TYPE_Q6_K ? 3 : 2;
+// Wide Q8_0 (single_unit) uses 1 stage (17 KB) to double occupancy from 2 to 4 CTAs/SM.
+static constexpr __host__ __device__ int mmq_few_nstages(const ggml_type type, const int ncl = 1, const bool single_unit = false) {
+    return ncl > 1 ? MMQ_FEW_NSTAGES_CLUSTER : single_unit ? 1 : type == GGML_TYPE_Q6_K ? 3 : 2;
 }
 
 // The src0 data of a ring stage does not fill whole 16 byte chunks, it is copied from the preceding 16 byte boundary.
@@ -101,7 +102,7 @@ static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type typ
 }
 
 static constexpr __host__ __device__ int mmq_few_nbytes_shared(const ggml_type type, const int ncg, const int nmt, const bool fp4, const int ncl = 1, const bool single_unit = false) {
-    return MMQ_FEW_NWARPS/ncl*mmq_few_nstages(type, ncl)*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4, single_unit));
+    return MMQ_FEW_NWARPS/ncl*mmq_few_nstages(type, ncl, single_unit)*nmt*MMQ_FEW_NROWS*mmq_few_sram_stride(type, mmq_few_nunits_stage(type, ncg, nmt, fp4, single_unit));
 }
 
 // With Q6_K and Q8_0 two CUDA blocks with 32-row tiles would not fit into an SM.
@@ -132,7 +133,7 @@ static constexpr __host__ __device__ int mmq_few_niter(const ggml_type type, con
 static constexpr __host__ __device__ int mmq_few_nstages_used(const ggml_type type, const int ncg, const int nmt, const bool fp4,
         const bool has_ids, const int nunits, const int ncl = 1, const bool single_unit = false) {
     const int niter = mmq_few_niter(type, ncg, nmt, fp4, has_ids, nunits, single_unit);
-    return niter < mmq_few_nstages(type, ncl) ? (niter > 0 ? niter : 1) : mmq_few_nstages(type, ncl);
+    return niter < mmq_few_nstages(type, ncl, single_unit) ? (niter > 0 ? niter : 1) : mmq_few_nstages(type, ncl, single_unit);
 }
 
 static constexpr __host__ __device__ int mmq_few_nbytes_shared_used(const ggml_type type, const int ncg, const int nmt, const bool fp4,
@@ -816,7 +817,7 @@ static __global__ void mul_mat_q_few(
     constexpr int  unit_size    = mmq_few_unit_size(type);
     constexpr int  nrows        = nmt*MMQ_FEW_NROWS;
     constexpr int  nunits_stage = mmq_few_nunits_stage(type, ncg, nmt, fp4, single_unit);
-    constexpr int  nstages      = mmq_few_nstages(type, ncl);
+    constexpr int  nstages      = mmq_few_nstages(type, ncl, single_unit);
     constexpr bool unaligned    = mmq_few_unaligned(type, nunits_stage);
     constexpr int  nchunks      = mmq_few_nchunks(type, nunits_stage);
     constexpr int  sram_stride  = mmq_few_sram_stride(type, nunits_stage);
@@ -929,62 +930,111 @@ static __global__ void mul_mat_q_few(
         auto iu_at = [&](const int it) -> int {
             return (it >> 1)*(2*nwarps) + 2*warp + (it & 1);
         };
-#pragma unroll
-        for (int stage = 0; stage < nstages - 1; ++stage) {
-            const int iu0 = iu_at(stage);
-            if (iu0 < nunits) {
-                load_stage(stage, iu0);
+        if constexpr (nstages == 1) {
+            const int iu_first = iu_at(0);
+            if (iu_first < nunits) {
+                load_stage(0, iu_first);
             }
             cp_async_commit_group();
-        }
-        if (x_is_constant) {
-            ggml_cuda_pdl_sync();
-        }
-        ggml_cuda_pdl_lc();
-
-        y_frag_t yf[1][ncg];
-        const int iu_first = iu_at(0);
-        if (iu_first < nunits) {
-            load_y(yf[0], iu_first);
-        }
-        for (int iter = 0; ; ++iter) {
-            const int iu0 = iu_at(iter);
-            if (iu0 >= nunits) {
-                break;
+            if (x_is_constant) {
+                ggml_cuda_pdl_sync();
             }
-            const int iu_load = iu_at(iter + nstages - 1);
-            if (iu_load < nunits) {
-                load_stage((iter + nstages - 1) % nstages, iu_load);
+
+            y_frag_t yf[1][ncg];
+            if (iu_first < nunits) {
+                load_y(yf[0], iu_first);
             }
-            cp_async_commit_group();
-
-            const int  iu_next  = iu_at(iter + 1);
-            const bool has_next = iu_next < nunits;
-
-            cp_async_wait_group<nstages - 1>();
-            ggml_cuda_syncwarp();
-
-            const char * xs = ring + (iter % nstages)*nbytes_stage;
-            const int off_stage = unaligned ? (iu0*unit_size) % 16 : 0;
-#pragma unroll
-            for (int m = 0; m < nmt; ++m) {
-                const char * const xr[2] = {
-                    xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 0)*sram_stride + (off_row[2*m + 0] + off_stage) % 16,
-                    xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 8)*sram_stride + (off_row[2*m + 1] + off_stage) % 16,
-                };
-                if constexpr (fp4) {
-                    mmq_few_vec_dot_nvfp4_fp4<ncg>(xr, yf[0], sum[m]);
-                } else if constexpr (f16_y) {
-                    mmq_few_vec_dot_f8<ncg>(xr, yf[0], sum[m]);
-                } else {
-                    mmq_few_vec_dot<type, ncg>(xr, yf[0], sum[m]);
+            for (int iter = 0; ; ++iter) {
+                const int iu0 = iu_at(iter);
+                if (iu0 >= nunits) {
+                    break;
                 }
-            }
-            if (has_next) {
-                load_y(yf[0], iu_next);
-            }
+                if (iter > 0) {
+                    load_stage(0, iu0);
+                    cp_async_commit_group();
+                    load_y(yf[0], iu0);
+                }
+                if (iu_at(iter + 1) >= nunits) {
+                    ggml_cuda_pdl_lc();
+                }
+                cp_async_wait_all();
+                ggml_cuda_syncwarp();
 
-            ggml_cuda_syncwarp(); // the stage is overwritten in the next iteration
+                const int off_stage = unaligned ? (iu0*unit_size) % 16 : 0;
+#pragma unroll
+                for (int m = 0; m < nmt; ++m) {
+                    const char * const xr[2] = {
+                        ring + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 0)*sram_stride + (off_row[2*m + 0] + off_stage) % 16,
+                        ring + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 8)*sram_stride + (off_row[2*m + 1] + off_stage) % 16,
+                    };
+                    if constexpr (fp4) {
+                        mmq_few_vec_dot_nvfp4_fp4<ncg>(xr, yf[0], sum[m]);
+                    } else if constexpr (f16_y) {
+                        mmq_few_vec_dot_f8<ncg>(xr, yf[0], sum[m]);
+                    } else {
+                        mmq_few_vec_dot<type, ncg>(xr, yf[0], sum[m]);
+                    }
+                }
+                ggml_cuda_syncwarp(); // the stage is overwritten in the next iteration
+            }
+        } else {
+#pragma unroll
+            for (int stage = 0; stage < nstages - 1; ++stage) {
+                const int iu0 = iu_at(stage);
+                if (iu0 < nunits) {
+                    load_stage(stage, iu0);
+                }
+                cp_async_commit_group();
+            }
+            if (x_is_constant) {
+                ggml_cuda_pdl_sync();
+            }
+            ggml_cuda_pdl_lc();
+
+            y_frag_t yf[1][ncg];
+            const int iu_first = iu_at(0);
+            if (iu_first < nunits) {
+                load_y(yf[0], iu_first);
+            }
+            for (int iter = 0; ; ++iter) {
+                const int iu0 = iu_at(iter);
+                if (iu0 >= nunits) {
+                    break;
+                }
+                const int iu_load = iu_at(iter + nstages - 1);
+                if (iu_load < nunits) {
+                    load_stage((iter + nstages - 1) % nstages, iu_load);
+                }
+                cp_async_commit_group();
+
+                const int  iu_next  = iu_at(iter + 1);
+                const bool has_next = iu_next < nunits;
+
+                cp_async_wait_group<nstages - 1>();
+                ggml_cuda_syncwarp();
+
+                const char * xs = ring + (iter % nstages)*nbytes_stage;
+                const int off_stage = unaligned ? (iu0*unit_size) % 16 : 0;
+#pragma unroll
+                for (int m = 0; m < nmt; ++m) {
+                    const char * const xr[2] = {
+                        xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 0)*sram_stride + (off_row[2*m + 0] + off_stage) % 16,
+                        xs + (MMQ_FEW_NROWS*m + threadIdx.x/4 + 8)*sram_stride + (off_row[2*m + 1] + off_stage) % 16,
+                    };
+                    if constexpr (fp4) {
+                        mmq_few_vec_dot_nvfp4_fp4<ncg>(xr, yf[0], sum[m]);
+                    } else if constexpr (f16_y) {
+                        mmq_few_vec_dot_f8<ncg>(xr, yf[0], sum[m]);
+                    } else {
+                        mmq_few_vec_dot<type, ncg>(xr, yf[0], sum[m]);
+                    }
+                }
+                if (has_next) {
+                    load_y(yf[0], iu_next);
+                }
+
+                ggml_cuda_syncwarp(); // the stage is overwritten in the next iteration
+            }
         }
     } else {
 #pragma unroll
