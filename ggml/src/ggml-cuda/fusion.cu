@@ -9,6 +9,7 @@
 #include "dsv4-hc.cuh"
 #include "elem-fuse.cuh"
 #include "fp8.cuh"
+#include "fwht.cuh"
 #include "gate-mul.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
@@ -2690,6 +2691,92 @@ static int ggml_cuda_try_fuse_sigmoid_dot_mul(ggml_backend_cuda_context * cuda_c
     return 2;
 }
 
+struct ggml_cuda_fwht_sigmoid_mul_match {
+    const ggml_tensor * src  = nullptr;
+    const ggml_tensor * gate = nullptr;
+    ggml_tensor *       dst  = nullptr;
+};
+
+static int ggml_cuda_match_fwht_sigmoid_mul(const ggml_cgraph * cgraph, const int i, ggml_cuda_fwht_sigmoid_mul_match & m) {
+    const ggml_tensor * fwht = cgraph->nodes[i];
+    if (!ggml_cuda_op_mul_mat_use_fwht(fwht) || fwht->src[1]->type != GGML_TYPE_F32 || fwht->src[1]->ne[0] != 64) {
+        return 0;
+    }
+    if (i + 2 >= cgraph->n_nodes) {
+        return 0;
+    }
+    const bool has_reshape = cgraph->nodes[i + 1]->op == GGML_OP_RESHAPE;
+    const int  n           = has_reshape ? 4 : 3;
+    if (i + n > cgraph->n_nodes) {
+        return 0;
+    }
+
+    const ggml_tensor * fwht_view = has_reshape ? cgraph->nodes[i + 1] : fwht;
+    const ggml_tensor * sig       = cgraph->nodes[i + n - 2];
+    ggml_tensor *       mul       = cgraph->nodes[i + n - 1];
+
+    if ((has_reshape && (fwht_view->src[0] != fwht || !ggml_is_contiguous(fwht_view))) ||
+            sig->op != GGML_OP_UNARY || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->op != GGML_OP_MUL) {
+        return 0;
+    }
+    if (!((mul->src[0] == fwht_view && mul->src[1] == sig) || (mul->src[0] == sig && mul->src[1] == fwht_view))) {
+        return 0;
+    }
+
+    const ggml_tensor * gate = sig->src[0];
+    if (gate == nullptr || gate->type != GGML_TYPE_F32 || sig->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous_1(gate) || gate->nb[0] != sizeof(float) || !ggml_is_contiguous(mul) ||
+            !ggml_are_same_shape(gate, mul) || !ggml_are_same_shape(fwht_view, mul) ||
+            mul->ne[0] <= 0 || mul->ne[0] % 64 != 0 || ggml_nelements(mul) != ggml_nelements(fwht)) {
+        return 0;
+    }
+
+    const ggml_op ops_r[4] = { GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL };
+    const ggml_op ops_d[3] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL };
+    const int     out      = i + n - 1;
+    if (!ggml_can_fuse_subgraph(cgraph, i, n, has_reshape ? ops_r : ops_d, &out, 1)) {
+        return 0;
+    }
+
+    m.src  = fwht->src[1];
+    m.gate = gate;
+    m.dst  = mul;
+    return n;
+}
+
+static int ggml_cuda_try_fuse_fwht_sigmoid_mul(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const int i) {
+    ggml_cuda_fwht_sigmoid_mul_match m;
+    const int n = ggml_cuda_match_fwht_sigmoid_mul(cgraph, i, m);
+    if (n == 0) {
+        return 0;
+    }
+    const int out = i + n - 1;
+    if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, n, &out, 1)) {
+        return 0;
+    }
+
+    void *   q8        = nullptr;
+    int      q8_layout = -1;
+    unsigned layouts   = 0;
+    if (ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32) {
+#if !defined(GGML_USE_HIP)
+        if (m.dst->ne[0] % QK_K == 0) {
+            layouts |= ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMQ_FEW_D4) |
+                       ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMQ_FEW_DS4);
+        }
+#endif // !defined(GGML_USE_HIP)
+        if (m.dst->ne[0] % MATRIX_ROW_PADDING == 0) {
+            layouts |= ggml_cuda_q8_1_layout_bit(GGML_CUDA_Q8_1_MMVQ);
+        }
+    }
+    if (layouts != 0) {
+        q8 = ggml_cuda_q8_1_prefill(*cuda_ctx, cgraph, i + n, m.dst, layouts, &q8_layout);
+    }
+
+    ggml_cuda_op_fwht64_sigmoid_mul(*cuda_ctx, m.src, m.gate, m.dst, q8, q8_layout);
+    return n - 1;
+}
+
 static int ggml_cuda_try_fuse_argmax_rows(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     ggml_tensor * node = cgraph->nodes[i];
     if (!ggml_cuda_argmax_rows_supported(node)) {
@@ -3325,6 +3412,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (int n = ggml_cuda_try_fuse_sigmoid_dot_mul(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_fwht_sigmoid_mul(cuda_ctx, cgraph, i)) {
         return n;
     }
 
@@ -4037,6 +4128,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         if (const int ng = ggml_cuda_match_add_hc_post(cgraph, i, false, g0)) {
             add_alloc_deps(i, g0 + ng);
             i = g0 + ng;
+            continue;
+        }
+
+        ggml_cuda_fwht_sigmoid_mul_match fwht_sm;
+        if (const int n = ggml_cuda_match_fwht_sigmoid_mul(cgraph, i, fwht_sm)) {
+            add_alloc_deps(i, i + n - 1);
+            i += n - 1;
             continue;
         }
 
