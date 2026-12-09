@@ -2085,6 +2085,18 @@ static hc_mix_prefetch ggml_cuda_hc_mix_find_prefetch(const ggml_cgraph * cgraph
                 ggml_backend_buffer_get_usage(w->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
             continue;
         }
+        // Fused MoE router preloads its own (possibly BF16-cached) weights via PDL before sync.
+        if (j + 1 < cgraph->n_nodes && cgraph->nodes[j + 1]->src[0] == node &&
+                (cgraph->nodes[j + 1]->op == GGML_OP_UNARY || cgraph->nodes[j + 1]->op == GGML_OP_SOFT_MAX)) {
+            ggml_cuda_topk_moe_args args;
+            if (ggml_cuda_topk_moe_fusion(cgraph, j + 1, args) && !args.delayed_softmax) {
+                ggml_cuda_topk_moe_plan plan;
+                ggml_cuda_topk_moe_build_plan(cgraph, j, args, plan);
+                if (ggml_cuda_should_fuse_moe_router(node, plan.weights, args)) {
+                    continue;
+                }
+            }
+        }
         const uintptr_t a   = ((uintptr_t) w->data + 15) & ~(uintptr_t) 15;
         uintptr_t       end = (uintptr_t) w->data + ggml_nbytes(w);
         const uintptr_t buf_base = (uintptr_t) ggml_backend_buffer_get_base(w->buffer);

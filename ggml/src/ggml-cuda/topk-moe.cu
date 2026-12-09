@@ -9,6 +9,8 @@
 
 #include <cmath>
 #include <initializer_list>
+#include <unordered_map>
+#include <vector>
 
 // Kernel config struct - passed by value to CUDA kernel
 struct topk_moe_config {
@@ -400,11 +402,34 @@ __global__ void topk_moe_cuda(const float *         logits,
 #define MOE_ROUTER_BLOCK_SIZE 256
 #define MOE_ROUTER_MAX_ITER   4
 
+static __device__ __forceinline__ float4 moe_router_bf16x4_to_f32(const uint2 u) {
+    return make_float4(
+        __uint_as_float((u.x & 0xFFFFu) << 16),
+        __uint_as_float(u.x & 0xFFFF0000u),
+        __uint_as_float((u.y & 0xFFFFu) << 16),
+        __uint_as_float(u.y & 0xFFFF0000u));
+}
+
+static __global__ void moe_router_check_pack_bf16(const uint32_t * __restrict__ src, uint16_t * __restrict__ dst,
+        const size_t n_elems, uint32_t * __restrict__ has_low16) {
+    const size_t idx    = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    uint32_t bad = 0;
+    for (size_t i = idx; i < n_elems; i += stride) {
+        const uint32_t v = src[i];
+        bad |= (v & 0xFFFFu);
+        dst[i] = (uint16_t) (v >> 16);
+    }
+    if (bad != 0) {
+        atomicOr(has_low16, 1u);
+    }
+}
+
 // The router MUL_MAT computes each logit as mul_mat_vec_f does with 256 threads, so the logits match the unfused path bit for bit.
 // It launches its dependents only on exit: an early expert MUL_MAT_ID fills every SM and stalls a concurrent shared expert branch.
-template <int ncols_dst, int n_experts>
+template <int ncols_dst, int n_experts, bool use_bf16>
 __launch_bounds__(MOE_ROUTER_BLOCK_SIZE, 1)
-__global__ void moe_router_topk_f32(const float *         x_ptr,
+__global__ void moe_router_topk_f32(const void *          x_ptr,
                                     const float *         y_ptr,
                                     float *               logits,
                                     float *               weights,
@@ -426,12 +451,23 @@ __global__ void moe_router_topk_f32(const float *         x_ptr,
     const int row = blockIdx.x;
     const int tid = threadIdx.y*warp_size + threadIdx.x;
 
-    const float4 * x4 = (const float4 *) x_ptr + int64_t(row)*stride_row4;
-    float4 xv[MOE_ROUTER_MAX_ITER];
+    [[maybe_unused]] uint2  xbf[use_bf16 ? MOE_ROUTER_MAX_ITER : 1];
+    [[maybe_unused]] float4 xf [use_bf16 ? 1 : MOE_ROUTER_MAX_ITER];
+    if constexpr (use_bf16) {
+        const uint2 * x2 = (const uint2 *) x_ptr + int64_t(row)*stride_row4;
 #pragma unroll
-    for (int it = 0; it < MOE_ROUTER_MAX_ITER; ++it) {
-        if (it < niter) {
-            xv[it] = x4[it*block_size + tid];
+        for (int it = 0; it < MOE_ROUTER_MAX_ITER; ++it) {
+            if (it < niter) {
+                xbf[it] = x2[it*block_size + tid];
+            }
+        }
+    } else {
+        const float4 * x4 = (const float4 *) x_ptr + int64_t(row)*stride_row4;
+#pragma unroll
+        for (int it = 0; it < MOE_ROUTER_MAX_ITER; ++it) {
+            if (it < niter) {
+                xf[it] = x4[it*block_size + tid];
+            }
         }
     }
 
@@ -443,7 +479,7 @@ __global__ void moe_router_topk_f32(const float *         x_ptr,
     for (int it = 0; it < MOE_ROUTER_MAX_ITER; ++it) {
         if (it < niter) {
             const int    col4 = it*block_size + tid;
-            const float4 tmpx = xv[it];
+            const float4 tmpx = use_bf16 ? moe_router_bf16x4_to_f32(xbf[it]) : xf[it];
 #pragma unroll
             for (int j = 0; j < ncols_dst; ++j) {
                 const float4 tmpy = y4[j*stride_col_y4 + col4];
@@ -507,10 +543,24 @@ __global__ void moe_router_topk_f32(const float *         x_ptr,
         logits[tid*n_experts + row] = value;
     }
 
+    __shared__ bool is_last;
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    __syncthreads();
+    if (tid == 0) {
+        unsigned int old;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(counter) : "memory");
+        is_last = (old == gridDim.x - 1);
+        if (is_last) {
+            *counter = 0;
+        }
+    }
+    __syncthreads();
+    if (!is_last) {
+        return;
+    }
+#else
     __threadfence();
     __syncthreads();
-
-    __shared__ bool is_last;
     if (tid == 0) {
         is_last = atomicAdd(counter, 1u) == gridDim.x - 1;
     }
@@ -522,6 +572,7 @@ __global__ void moe_router_topk_f32(const float *         x_ptr,
         *counter = 0;
     }
     __threadfence();
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
 
     constexpr int experts_per_thread = calc_experts_per_thread(n_experts, warp_size);
 
@@ -736,6 +787,19 @@ bool ggml_cuda_should_use_topk_moe(const ggml_tensor * gating_op,
 
 #define MOE_ROUTER_MAX_NCOLS 4096
 
+struct ggml_cuda_moe_router_bf16_entry {
+    const ggml_backend_buffer * buffer = nullptr;
+    size_t                      src_nbytes = 0;
+    void *                      ptr        = nullptr;
+    size_t                      nbytes     = 0;
+};
+
+struct ggml_cuda_moe_router_bf16_arena {
+    char * base   = nullptr;
+    size_t usable = 0;
+    size_t used   = 0;
+};
+
 struct ggml_cuda_moe_router_state {
     unsigned int * counters    = nullptr; // one per stream, reset to 0 by each last block
     block_q8_1 *   q8_1        = nullptr;
@@ -743,6 +807,10 @@ struct ggml_cuda_moe_router_state {
     size_t         src1_nbytes = 0;
     int64_t        ne10        = 0;
     int64_t        nrows       = 0;
+    cudaStream_t   pack_stream = nullptr;
+    uint32_t *     pack_flag   = nullptr;
+    std::vector<ggml_cuda_moe_router_bf16_arena> arenas;
+    std::unordered_map<const void *, ggml_cuda_moe_router_bf16_entry> bf16_cache;
 };
 
 static ggml_cuda_moe_router_state & ggml_cuda_moe_router_get(ggml_backend_cuda_context & ctx) {
@@ -754,10 +822,90 @@ static ggml_cuda_moe_router_state & ggml_cuda_moe_router_get(ggml_backend_cuda_c
         CUDA_CHECK(cudaMalloc(&st->counters, GGML_CUDA_MAX_STREAMS*sizeof(unsigned int)));
         CUDA_CHECK(cudaMemset(st->counters, 0, GGML_CUDA_MAX_STREAMS*sizeof(unsigned int)));
         CUDA_CHECK(cudaMalloc(&st->q8_1, MMVF_MAX_BATCH_SIZE*(MOE_ROUTER_MAX_NCOLS/QK8_1)*sizeof(block_q8_1)));
+        CUDA_CHECK(cudaStreamCreateWithFlags(&st->pack_stream, cudaStreamNonBlocking));
+        CUDA_CHECK(cudaMalloc(&st->pack_flag, sizeof(uint32_t)));
         CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
         ctx.moe_router = st;
     }
     return *ctx.moe_router;
+}
+
+static bool moe_router_is_static_f32_weight(const ggml_tensor * w) {
+    if (w == nullptr || w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) || !ggml_is_matrix(w)) {
+        return false;
+    }
+    const ggml_tensor * root = w->view_src ? w->view_src : w;
+    if (root->op != GGML_OP_NONE || root->buffer == nullptr || ggml_backend_buffer_is_host(root->buffer) ||
+            ggml_backend_buffer_get_usage(root->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            (root->flags & GGML_TENSOR_FLAG_PARAM)) {
+        return false;
+    }
+    return w->ne[1] == 256 && w->ne[0] % (4*MOE_ROUTER_BLOCK_SIZE) == 0 && w->ne[0] <= MOE_ROUTER_MAX_NCOLS;
+}
+
+static const void * moe_router_bf16_cache_get(ggml_backend_cuda_context & ctx, const ggml_tensor * w) {
+    if (!moe_router_is_static_f32_weight(w)) {
+        return nullptr;
+    }
+    ggml_cuda_moe_router_state & st = ggml_cuda_moe_router_get(ctx);
+    const size_t src_nb = ggml_nbytes(w);
+    auto it = st.bf16_cache.find(w->data);
+    if (it != st.bf16_cache.end() && it->second.buffer == w->buffer && it->second.src_nbytes == src_nb) {
+        return it->second.ptr;
+    }
+
+    const size_t n_elems = (size_t) w->ne[0] * (size_t) w->ne[1];
+    const size_t dst_nb  = n_elems * sizeof(uint16_t);
+    const size_t aligned = (dst_nb + 255) & ~(size_t) 255;
+
+    ggml_cuda_set_device(ctx.device);
+    cudaStreamCaptureMode cap_mode = cudaStreamCaptureModeRelaxed;
+    CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&cap_mode));
+
+    constexpr size_t arena_size = 48ull*1024*1024;
+    ggml_cuda_moe_router_bf16_arena * arena = nullptr;
+    bool new_arena = false;
+    for (auto & a : st.arenas) {
+        if (a.used + aligned <= a.usable) {
+            arena = &a;
+            break;
+        }
+    }
+    if (arena == nullptr) {
+        const size_t usable = std::max(arena_size, aligned);
+        char * base = nullptr;
+        if (cudaMalloc(&base, usable) != cudaSuccess) {
+            CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&cap_mode));
+            return nullptr;
+        }
+        st.arenas.push_back({base, usable, 0});
+        arena = &st.arenas.back();
+        new_arena = true;
+    }
+
+    void * dst = arena->base + arena->used;
+    CUDA_CHECK(cudaMemsetAsync(st.pack_flag, 0, sizeof(uint32_t), st.pack_stream));
+    const int nblocks = (int) std::min<size_t>((n_elems + 255) / 256, 2048);
+    moe_router_check_pack_bf16<<<nblocks, 256, 0, st.pack_stream>>>(
+        (const uint32_t *) w->data, (uint16_t *) dst, n_elems, st.pack_flag);
+    uint32_t has_low16 = 1;
+    CUDA_CHECK(cudaMemcpyAsync(&has_low16, st.pack_flag, sizeof(uint32_t), cudaMemcpyDeviceToHost, st.pack_stream));
+    CUDA_CHECK(cudaStreamSynchronize(st.pack_stream));
+
+    ggml_cuda_moe_router_bf16_entry ent;
+    ent.buffer     = w->buffer;
+    ent.src_nbytes = src_nb;
+    if (has_low16 == 0) {
+        arena->used += aligned;
+        ent.ptr      = dst;
+        ent.nbytes   = dst_nb;
+    } else if (new_arena && arena->used == 0) {
+        CUDA_CHECK(cudaFree(arena->base));
+        st.arenas.pop_back();
+    }
+    CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&cap_mode));
+    st.bf16_cache[w->data] = ent;
+    return ent.ptr;
 }
 
 bool ggml_cuda_should_fuse_moe_router(const ggml_tensor * router, const ggml_tensor * weights, const ggml_cuda_topk_moe_args & args) {
@@ -771,13 +919,14 @@ bool ggml_cuda_should_fuse_moe_router(const ggml_tensor * router, const ggml_ten
 
     const ggml_tensor * src0 = router->src[0];
     const ggml_tensor * src1 = router->src[1];
-    if (src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || router->type != GGML_TYPE_F32 ||
+    if ((src0->type != GGML_TYPE_F32 && src0->type != GGML_TYPE_BF16) || src1->type != GGML_TYPE_F32 || router->type != GGML_TYPE_F32 ||
             ggml_get_src_scale(router, 0) != nullptr || ggml_cuda_op_mul_mat_use_fwht(router)) {
         return false;
     }
+    const size_t align0 = src0->type == GGML_TYPE_BF16 ? sizeof(uint2) : sizeof(float4);
     if (!ggml_is_contiguous(src0) || !ggml_is_matrix(src0) || !ggml_is_matrix(src1) || !ggml_is_contiguous(router) ||
             src1->nb[0] != sizeof(float) || src1->nb[1] % sizeof(float4) != 0 ||
-            !ggml_cuda_is_aligned(src0, sizeof(float4)) || !ggml_cuda_is_aligned(src1, sizeof(float4))) {
+            !ggml_cuda_is_aligned(src0, align0) || !ggml_cuda_is_aligned(src1, sizeof(float4))) {
         return false;
     }
 
@@ -797,11 +946,16 @@ bool ggml_cuda_should_fuse_moe_router(const ggml_tensor * router, const ggml_ten
 }
 
 template <int ncols_dst>
-static void launch_moe_router_topk(const ggml_cuda_kernel_launch_params & lp, const float * x, const float * y, float * logits,
+static void launch_moe_router_topk(const ggml_cuda_kernel_launch_params & lp, const void * x, bool is_bf16, const float * y, float * logits,
         float * weights, int32_t * ids, block_q8_1 * y_q8_1, unsigned int * counter, int niter, int stride_row4, int stride_col_y4,
         int n_expert_used, float clamp_val, float scale_val, const topk_moe_config & config) {
-    ggml_cuda_kernel_launch(moe_router_topk_f32<ncols_dst, 256>, lp,
-        x, y, logits, weights, ids, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config);
+    if (is_bf16) {
+        ggml_cuda_kernel_launch(moe_router_topk_f32<ncols_dst, 256, true>, lp,
+            x, y, logits, weights, ids, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config);
+    } else {
+        ggml_cuda_kernel_launch(moe_router_topk_f32<ncols_dst, 256, false>, lp,
+            x, y, logits, weights, ids, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config);
+    }
 }
 
 void ggml_cuda_op_moe_router_topk(ggml_backend_cuda_context &     ctx,
@@ -851,30 +1005,39 @@ void ggml_cuda_op_moe_router_topk(ggml_backend_cuda_context &     ctx,
         st.nrows       = ntok;
     }
 
+    const void * x       = src0->data;
+    bool         is_bf16 = src0->type == GGML_TYPE_BF16;
+    int          stride_row4 = src0->nb[1] / (is_bf16 ? sizeof(uint2) : sizeof(float4));
+    if (!is_bf16) {
+        if (const void * bf16_ptr = moe_router_bf16_cache_get(ctx, src0)) {
+            x           = bf16_ptr;
+            is_bf16     = true;
+            stride_row4 = ncols / 4;
+        }
+    }
+
     const int niter         = ncols / (4*MOE_ROUTER_BLOCK_SIZE);
-    const int stride_row4   = src0->nb[1] / sizeof(float4);
     const int stride_col_y4 = src1->nb[1] / sizeof(float4);
 
     const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(
         dim3(n_experts), dim3(WARP_SIZE, MOE_ROUTER_BLOCK_SIZE/WARP_SIZE), 0, ctx.stream());
 
-    const float * x       = (const float *) src0->data;
-    const float * y       = (const float *) src1->data;
-    float *       logits  = (float *) router->data;
-    float *       w       = (float *) weights->data;
-    int32_t *     ids_d   = (int32_t *) ids->data;
-    block_q8_1 *  y_q8_1  = write_q8_1 ? st.q8_1 : nullptr;
+    const float *  y       = (const float *) src1->data;
+    float *        logits  = (float *) router->data;
+    float *        w       = (float *) weights->data;
+    int32_t *      ids_d   = (int32_t *) ids->data;
+    block_q8_1 *   y_q8_1  = write_q8_1 ? st.q8_1 : nullptr;
     unsigned int * counter = st.counters + ctx.curr_stream_no;
 
     switch (ntok) {
-        case 1: launch_moe_router_topk<1>(lp, x, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
-        case 2: launch_moe_router_topk<2>(lp, x, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
-        case 3: launch_moe_router_topk<3>(lp, x, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
-        case 4: launch_moe_router_topk<4>(lp, x, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
-        case 5: launch_moe_router_topk<5>(lp, x, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
-        case 6: launch_moe_router_topk<6>(lp, x, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
-        case 7: launch_moe_router_topk<7>(lp, x, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
-        case 8: launch_moe_router_topk<8>(lp, x, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
+        case 1: launch_moe_router_topk<1>(lp, x, is_bf16, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
+        case 2: launch_moe_router_topk<2>(lp, x, is_bf16, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
+        case 3: launch_moe_router_topk<3>(lp, x, is_bf16, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
+        case 4: launch_moe_router_topk<4>(lp, x, is_bf16, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
+        case 5: launch_moe_router_topk<5>(lp, x, is_bf16, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
+        case 6: launch_moe_router_topk<6>(lp, x, is_bf16, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
+        case 7: launch_moe_router_topk<7>(lp, x, is_bf16, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
+        case 8: launch_moe_router_topk<8>(lp, x, is_bf16, y, logits, w, ids_d, y_q8_1, counter, niter, stride_row4, stride_col_y4, n_expert_used, clamp_val, scale_val, config); break;
         default: GGML_ABORT("fatal error");
     }
 }
@@ -914,6 +1077,11 @@ void ggml_cuda_moe_router_free(ggml_backend_cuda_context & ctx) {
         return;
     }
     ggml_cuda_set_device(ctx.device);
+    for (auto & a : st->arenas) {
+        CUDA_CHECK(cudaFree(a.base));
+    }
+    CUDA_CHECK(cudaFree(st->pack_flag));
+    CUDA_CHECK(cudaStreamDestroy(st->pack_stream));
     CUDA_CHECK(cudaFree(st->counters));
     CUDA_CHECK(cudaFree(st->q8_1));
     delete st;
