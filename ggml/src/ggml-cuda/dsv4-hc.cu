@@ -331,6 +331,121 @@ static __global__ void dsv4_hc_post_hc4_f32(
     d[3*sd1] = xv * p3 + r3;
 }
 
+template <bool preload_res_post>
+static __global__ void dsv4_hc_post_moe_hc4_f32(
+        const float * __restrict__ experts,
+        const float * __restrict__ expert_scale,
+        const float * __restrict__ weights,
+        const float *              addend,
+        const float *              residual,
+        const float * __restrict__ post,
+        float *       __restrict__ dst,
+        int64_t n_embd,
+        int     n_expert_used,
+        int64_t sr1,
+        int64_t sr2,
+        int64_t sp0,
+        int64_t sp1,
+        int64_t sd1,
+        int64_t sd2,
+        float   gate_scale_in,
+        float   gate_scale_out) {
+    ggml_cuda_pdl_lc();
+    const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t it = blockIdx.y;
+
+    float p0, p1, p2, p3;
+    float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+    if constexpr (preload_res_post) {
+        const int lane = threadIdx.x & (WARP_SIZE - 1);
+        float pl = 0.0f;
+        if (lane < DSV4_HC) {
+            pl = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * post[lane*sp0 + it*sp1]))));
+        }
+        p0 = __shfl_sync(0xffffffff, pl, 0);
+        p1 = __shfl_sync(0xffffffff, pl, 1);
+        p2 = __shfl_sync(0xffffffff, pl, 2);
+        p3 = __shfl_sync(0xffffffff, pl, 3);
+        if (i0 < n_embd) {
+            const float * r = residual + i0 + it*sr2;
+            r0 = r[0*sr1];
+            r1 = r[1*sr1];
+            r2 = r[2*sr1];
+            r3 = r[3*sr1];
+        }
+    }
+
+    ggml_cuda_pdl_sync();
+
+    if constexpr (!preload_res_post) {
+        const int lane = threadIdx.x & (WARP_SIZE - 1);
+        float pl = 0.0f;
+        if (lane < DSV4_HC) {
+            pl = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * post[lane*sp0 + it*sp1]))));
+        }
+        p0 = __shfl_sync(0xffffffff, pl, 0);
+        p1 = __shfl_sync(0xffffffff, pl, 1);
+        p2 = __shfl_sync(0xffffffff, pl, 2);
+        p3 = __shfl_sync(0xffffffff, pl, 3);
+    }
+
+    if (i0 >= n_embd) {
+        return;
+    }
+
+    const uint64_t first_row = (uint64_t) it * n_expert_used;
+    float sum;
+    if (expert_scale == nullptr && n_expert_used == 8) {
+        const float * ex = experts + first_row * n_embd + i0;
+        const float * wt = weights + first_row;
+        const float e0 = ex[0 * n_embd], w0 = wt[0];
+        const float e1 = ex[1 * n_embd], w1 = wt[1];
+        const float e2 = ex[2 * n_embd], w2 = wt[2];
+        const float e3 = ex[3 * n_embd], w3 = wt[3];
+        const float e4 = ex[4 * n_embd], w4 = wt[4];
+        const float e5 = ex[5 * n_embd], w5 = wt[5];
+        const float e6 = ex[6 * n_embd], w6 = wt[6];
+        const float e7 = ex[7 * n_embd], w7 = wt[7];
+        const float add_v = addend != nullptr ? addend[it * n_embd + i0] : 0.0f;
+        sum = e0 * w0;
+        sum = fmaf(e1, w1, sum);
+        sum = fmaf(e2, w2, sum);
+        sum = fmaf(e3, w3, sum);
+        sum = fmaf(e4, w4, sum);
+        sum = fmaf(e5, w5, sum);
+        sum = fmaf(e6, w6, sum);
+        sum = fmaf(e7, w7, sum);
+        sum = addend != nullptr ? sum + add_v : sum;
+    } else {
+        const float first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
+        sum = (experts[first_row * n_embd + i0] * first_scale) * weights[first_row];
+
+        for (int expert = 1; expert < n_expert_used; ++expert) {
+            const uint64_t row   = first_row + expert;
+            const float    scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
+            sum += (experts[row * n_embd + i0] * scale) * weights[row];
+        }
+        if (addend != nullptr) {
+            sum = sum + addend[it * n_embd + i0];
+        }
+    }
+    const float xv = sum;
+
+    if constexpr (!preload_res_post) {
+        const float * r = residual + i0 + it*sr2;
+        r0 = r[0*sr1];
+        r1 = r[1*sr1];
+        r2 = r[2*sr1];
+        r3 = r[3*sr1];
+    }
+
+    float * d = dst + i0 + it*sd2;
+    d[0*sd1] = xv * p0 + r0;
+    d[1*sd1] = xv * p1 + r1;
+    d[2*sd1] = xv * p2 + r2;
+    d[3*sd1] = xv * p3 + r3;
+}
+
 void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * mixes = dst->src[0];
     const ggml_tensor * scale = dst->src[1];
@@ -524,6 +639,62 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
+}
+
+bool ggml_cuda_dsv4_hc_post_moe_supported(const ggml_tensor * experts, const ggml_tensor * expert_scale,
+        const ggml_tensor * weights, const ggml_tensor * addend, const ggml_tensor * dst) {
+    const ggml_tensor * residual = dst->src[1];
+    const int64_t       n_tokens = experts->ne[2] * experts->ne[3];
+    return experts->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32 &&
+        (expert_scale == nullptr || (expert_scale->type == GGML_TYPE_F32 && ggml_is_contiguous(expert_scale))) &&
+        (addend == nullptr || (addend->type == GGML_TYPE_F32 && ggml_is_contiguous(addend))) &&
+        residual->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        dst->src[3] == nullptr && residual->ne[1] == DSV4_HC && n_tokens <= 65535 &&
+        ggml_is_contiguous(experts) && ggml_is_contiguous(weights) &&
+        residual->nb[0] == sizeof(float) && dst->nb[0] == sizeof(float);
+}
+
+void ggml_cuda_op_dsv4_hc_post_moe(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * experts, const ggml_tensor * expert_scale, const ggml_tensor * weights,
+        const ggml_tensor * addend, ggml_tensor * dst,
+        const ggml_tensor * gate_scale_in, const ggml_tensor * gate_scale_out, const bool preload_res_post) {
+    GGML_ASSERT(gate_scale_out != nullptr && dst->src[3] == nullptr);
+    const ggml_tensor * residual = dst->src[1];
+    const ggml_tensor * post     = gate_scale_in != nullptr ? gate_scale_in->src[0] : gate_scale_out->src[0]->src[0];
+    const float         gate_in  = gate_scale_in != nullptr ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f;
+    const float         gate_out = ggml_get_op_params_f32(gate_scale_out, 0);
+
+    GGML_ASSERT(post->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_cuda_dsv4_hc_post_moe_supported(experts, expert_scale, weights, addend, dst));
+
+    const int64_t n_embd        = experts->ne[0];
+    const int     n_expert_used = (int) experts->ne[1];
+    const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
+
+    GGML_TENSOR_LOCALS(size_t, nbr, residual, nb);
+    GGML_TENSOR_LOCALS(size_t, nbp, post,     nb);
+    GGML_TENSOR_LOCALS(size_t, nbd, dst,      nb);
+
+    const int  block_size = 64;
+    const dim3 block_dims(block_size, 1, 1);
+    const dim3 grid_dims((unsigned int) ((n_embd + block_size - 1) / block_size), (unsigned int) n_tokens, 1);
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, ctx.stream());
+
+    auto kernel = preload_res_post ? dsv4_hc_post_moe_hc4_f32<true> : dsv4_hc_post_moe_hc4_f32<false>;
+    ggml_cuda_kernel_launch(kernel, launch_params,
+            (const float *) experts->data,
+            expert_scale ? (const float *) expert_scale->data : nullptr,
+            (const float *) weights->data,
+            addend ? (const float *) addend->data : nullptr,
+            (const float *) residual->data,
+            (const float *) post->data,
+            (float *) dst->data,
+            n_embd, n_expert_used,
+            nbr1 / sizeof(float), nbr2 / sizeof(float),
+            nbp0 / sizeof(float), nbp1 / sizeof(float),
+            nbd1 / sizeof(float), nbd2 / sizeof(float),
+            gate_in, gate_out);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 static constexpr int HC_MIX_NWARPS     = 8;

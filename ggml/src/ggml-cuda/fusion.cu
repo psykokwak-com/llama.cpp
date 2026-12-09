@@ -2963,7 +2963,7 @@ static bool ggml_cuda_defer_moe_weighted_reduction(ggml_backend_cuda_context * c
     return false;
 }
 
-static void ggml_cuda_launch_deferred_reduction(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
+static int ggml_cuda_launch_deferred_reduction(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, int i) {
     const ggml_cuda_deferred_reduction d = cuda_ctx->deferred_reduction;
     cuda_ctx->deferred_reduction = {};
     ggml_tensor * join = cgraph->nodes[i];
@@ -2982,6 +2982,55 @@ static void ggml_cuda_launch_deferred_reduction(ggml_backend_cuda_context * cuda
 
     if (only_join) {
         const ggml_tensor * other = join->src[0] == d.dst ? join->src[1] : join->src[0];
+        int g0 = 0;
+        const int ng = ggml_cuda_match_add_hc_post(cgraph, i, true, g0);
+        if (ng > 0) {
+            ggml_tensor * post = cgraph->nodes[g0 + ng];
+            int     idxs[5] = { i };
+            ggml_op ops[5]  = { GGML_OP_ADD };
+            for (int k = 0; k <= ng; ++k) {
+                idxs[k + 1] = g0 + k;
+                ops[k + 1]  = cgraph->nodes[g0 + k]->op;
+            }
+            const int n         = ng + 2;
+            const int outputs[] = { g0 + ng };
+            auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+                if (!a || !b) {
+                    return false;
+                }
+                const int64_t a0 = (int64_t) a->data;
+                const int64_t a1 = a0 + (int64_t) ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
+                const int64_t b0 = (int64_t) b->data;
+                const int64_t b1 = b0 + (int64_t) ggml_backend_buft_get_alloc_size(b->buffer->buft, b);
+                return (b0 <= a0 && a0 < b1) || (a0 <= b0 && b0 < a1);
+            };
+            if (ggml_cuda_dsv4_hc_post_moe_supported(d.experts, d.expert_scale, d.weights, other, post) &&
+                    ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops, outputs, 1) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, g0 + ng + 1 - i, outputs, 1, d.dst) &&
+                    !overlaps(post, d.experts) && !overlaps(post, d.weights) && !overlaps(post, d.expert_scale)) {
+                const ggml_tensor * gate_in  = ng == 3 ? cgraph->nodes[g0] : nullptr;
+                const ggml_tensor * gate_out = cgraph->nodes[g0 + ng - 1];
+                const ggml_tensor * post_raw = gate_in != nullptr ? gate_in->src[0] : gate_out->src[0]->src[0];
+                const ggml_tensor * residual = post->src[1];
+                bool preload_res_post = true;
+                for (const auto & [fork, event] : cuda_ctx->stream_context().events()) {
+                    if (event.join_node != join) {
+                        continue;
+                    }
+                    const auto & sm = event.stream_mapping;
+                    auto in_fork = [&](const ggml_tensor * t) {
+                        return sm.count(t) != 0 ||
+                            (t->view_src != nullptr && sm.count(t->view_src) != 0);
+                    };
+                    if (in_fork(residual) || in_fork(post_raw)) {
+                        preload_res_post = false;
+                    }
+                }
+                ggml_cuda_op_dsv4_hc_post_moe(*cuda_ctx, d.experts, d.expert_scale, d.weights, other, post,
+                        gate_in, gate_out, preload_res_post);
+                return g0 + ng - i;
+            }
+        }
         ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, d.experts, d.expert_scale, d.weights, join, other);
         cuda_ctx->hoisted_nodes.push_back(join);
         cuda_ctx->src1_cache_invalidate_if_written(join);
@@ -2989,6 +3038,7 @@ static void ggml_cuda_launch_deferred_reduction(ggml_backend_cuda_context * cuda
     } else {
         ggml_cuda_op_moe_weighted_reduction(*cuda_ctx, d.experts, d.expert_scale, d.weights, d.dst);
     }
+    return 0;
 }
 
 static int ggml_cuda_try_fuse_dflash2_conv(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
@@ -3401,7 +3451,9 @@ static int ggml_cuda_try_fuse_ple_conv(ggml_backend_cuda_context * cuda_ctx, con
 
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (cuda_ctx->deferred_reduction.join == cgraph->nodes[i]) {
-        ggml_cuda_launch_deferred_reduction(cuda_ctx, cgraph, i);
+        if (int n = ggml_cuda_launch_deferred_reduction(cuda_ctx, cgraph, i)) {
+            return n;
+        }
         if (cuda_ctx->is_hoisted(cgraph->nodes[i])) {
             return 0;
         }
@@ -4142,6 +4194,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             break;
         }
     }
+    std::unordered_map<const ggml_tensor *, ggml_cuda_moe_weighted_reduction_match> mwr_by_dst;
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         ggml_cuda_ple_gate_norm_match ple_gn;
         if (ggml_cuda_match_ple_gate_norm(cgraph, i, cuda_ctx->device, ple_gn)) {
@@ -4160,6 +4213,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         int g0 = 0;
         if (const int ng = ggml_cuda_match_add_hc_post(cgraph, i, false, g0)) {
             add_alloc_deps(i, g0 + ng);
+            const ggml_tensor * add = cgraph->nodes[i];
+            for (int s = 0; s < 2; ++s) {
+                const auto it = mwr_by_dst.find(add->src[s]);
+                if (it != mwr_by_dst.end()) {
+                    ggml_tensor * post = cgraph->nodes[g0 + ng];
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(it->second.experts), post);
+                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(it->second.weights), post);
+                    if (it->second.expert_scale != nullptr) {
+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(it->second.expert_scale), post);
+                    }
+                }
+            }
             i = g0 + ng;
             continue;
         }
@@ -4196,6 +4261,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
         ggml_cuda_moe_weighted_reduction_match match;
         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+            mwr_by_dst[match.dst] = match;
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.weights), match.dst);
             if (match.expert_scale != nullptr) {
