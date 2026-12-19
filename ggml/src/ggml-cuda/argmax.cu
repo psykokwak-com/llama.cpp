@@ -80,9 +80,9 @@ static __device__ __forceinline__ void argmax_update(float & maxval, int & argma
 struct argmax_rows_strided {
     const float * x;
     int32_t     * dst;
-    int64_t       ncols;
+    int64_t       s01;
 
-    __device__ const float * src_row(const int64_t row) const { return x + row * ncols; }
+    __device__ const float * src_row(const int64_t row) const { return x + row * s01; }
     __device__ int32_t     * dst_row(const int64_t row) const { return dst + row; }
 };
 
@@ -267,8 +267,8 @@ void ggml_cuda_argmax(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     cudaStream_t stream = ctx.stream();
 
-    if (nrows <= 16 && ne00 >= 4096) {
-        argmax_f32_two_stage(ctx, argmax_rows_strided{src0_d, dst_d, ne00}, ne00, nrows);
+    if (nrows <= 16 && ne00 >= 4096 && src0->nb[0] == sizeof(float)) {
+        argmax_f32_two_stage(ctx, argmax_rows_strided{src0_d, dst_d, (int64_t) (src0->nb[1] / sizeof(float))}, ne00, nrows);
         return;
     }
 
