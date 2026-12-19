@@ -1279,7 +1279,9 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells, 
         const uint32_t n_pool_real = (uint32_t) sq.pools.size();
         GGML_ASSERT(n_pool_real == st.n_pool_ub && n_pool_real < n_pool);
 
+        // graph inputs live in the compute buffer, which reuses them after their last use: only the device kpool keeps its contents
         const bool cache_hit =
+            dev_mode                              &&
             ic.pool_cells_ptr == cells_key        &&
             ic.pool_idxs_ptr  == idxs_key         &&
             ic.pool_mask_ptr  == mask_key         &&
