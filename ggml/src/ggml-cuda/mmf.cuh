@@ -3,6 +3,7 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
 #include "common-fastdiv.cuh"
+#include "common-launch.cuh"
 
 #include "mm.cuh"
 #include "mma.cuh"

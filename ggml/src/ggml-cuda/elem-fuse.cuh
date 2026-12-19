@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 // dst may be written over src by a kernel that reads each element before writing the same element:
 // no overlap, or the same contiguous layout at the same address
