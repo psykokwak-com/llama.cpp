@@ -218,9 +218,8 @@ static __global__ void flash_attn_mask_to_sparse_indices(
 
     const int q0 = group*ncols1;
     const int q1 = min(q0 + ncols1, n_queries);
-    const int nq = q1 - q0;
 
-    const uint16_t * mask = (const uint16_t *) (mask_ptr + sequence*s33 + q0*s31);
+    const half * mask = mask_ptr + sequence*s33 + q0*s31;
     int32_t * indices = indices_ptr + (int64_t(sequence)*gridDim.x + group)*n_kv_max;
 
     __shared__ int warp_counts[nwarps];

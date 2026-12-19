@@ -84,6 +84,8 @@ static __device__ __forceinline__ void quantize_mmq_few_store(const float4 xi, i
     }
 }
 
+mmq_q8_1_ds_layout mmq_get_q8_1_ds_layout(ggml_type type_x, int cc);
+
 // nvfp4_order: the value order of block_nvfp4 within 16 values, see quantize_mmq_few_q8_1.
 void quantize_mmq_few_q8_1_cuda(
         const void * x, ggml_type type_src1, void * vy, mmq_q8_1_ds_layout ds_layout, bool nvfp4_order, int64_t ne00, int64_t s01, int64_t s02, int64_t s03,

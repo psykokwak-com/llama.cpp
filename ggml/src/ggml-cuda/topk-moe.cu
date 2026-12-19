@@ -942,7 +942,7 @@ bool ggml_cuda_should_fuse_moe_router(const ggml_tensor * router, const ggml_ten
     const int cc        = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     return warp_size == 32 && !ggml_cuda_should_use_mmq_few(src0, src1, nullptr, router, cc) &&
-        ggml_cuda_should_use_mmvf(src0, src1->type, cc, warp_size, ntok, /*mul_mat_id =*/ false);
+        ggml_cuda_should_use_mmvf(src0, src1->type, router->type, cc, warp_size, ntok, /*mul_mat_id =*/ false);
 }
 
 template <int ncols_dst>
