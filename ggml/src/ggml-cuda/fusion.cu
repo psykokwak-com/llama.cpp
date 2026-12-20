@@ -2245,7 +2245,7 @@ static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_
 
 static int ggml_cuda_match_add_hc_post(const ggml_cgraph * cgraph, int i, bool allocated, int & g0) {
     const ggml_tensor * add = cgraph->nodes[i];
-    if (add->op != GGML_OP_ADD || i + 1 >= cgraph->n_nodes) {
+    if (add->op != GGML_OP_ADD || ggml_is_empty(add) || i + 1 >= cgraph->n_nodes) {
         return 0;
     }
 
