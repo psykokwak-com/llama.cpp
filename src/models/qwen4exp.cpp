@@ -1,3 +1,8 @@
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+// MSVC has no __builtin_prefetch; a prefetch is only a hint
+#define __builtin_prefetch(p, ...) _mm_prefetch((const char *) (p), _MM_HINT_T0)
+#endif
 #include "models.h"
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
