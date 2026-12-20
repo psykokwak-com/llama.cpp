@@ -5203,6 +5203,9 @@ bool llama_memory_can_shift(llama_memory_t mem) {
 // Returns the *actual* size of the state.
 // Intended to be used when saving to state to a buffer.
 size_t llama_state_get_size(llama_context * ctx) {
+    // a queued gated drafter decode is committed or released by synchronize(): measure after it, as get_data does
+    ctx->synchronize();
+
     return ctx->state_get_size();
 }
 
@@ -5254,6 +5257,9 @@ size_t llama_state_seq_set_data(llama_context * ctx, const uint8_t * src, size_t
 }
 
 size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    // a queued gated drafter decode is committed or released by synchronize(): measure after it, as get_data does
+    ctx->synchronize();
+
     return ctx->state_seq_get_size(seq_id, flags);
 }
 
